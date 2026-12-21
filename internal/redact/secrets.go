@@ -115,16 +115,47 @@ func credentials(s string, m span) (span, bool) {
 	return m, true
 }
 
+// secretPattern is a pattern for the candidate and the check on it, as in scan.
+type secretPattern struct {
+	re     *regexp.Regexp
+	accept func(string, span) (span, bool)
+}
+
+// keyPatterns find the secrets that a fixed prefix gives away.
+var keyPatterns = []secretPattern{{jwt, token}, {prefixedKey, token}, {dashKey, dashed}}
+
+// token and dashed accept a key. Its prefix can also start an ordinary
+// hyphenated name, so the match must look random as well.
+func token(s string, m span) (span, bool) {
+	return m, tokenStart(s, m.start) && (looksRandom(s[m.start:m.end]) || mixedCase(s[m.start+4:m.end]))
+}
+
+func dashed(s string, m span) (span, bool) {
+	return m, tokenStart(s, m.start) && (looksRandom(s[m.start+3:m.end]) || mixedCase(s[m.start+3:m.end]) && strings.ContainsAny(s[m.start+3:m.end], "0123456789"))
+}
+
+// telegramPath is a Telegram bot token as it stands in a link. token refuses it
+// because of the letter before it.
+var telegramPath = regexp.MustCompile(`/bot[0-9]{8,10}:AA[A-Za-z0-9_-]{33}`)
+
+// HasKey reports whether s contains a key with a known prefix, or a JWT. It is
+// for text that is too long for Redact, such as a link, and must be refused
+// rather than changed.
+func HasKey(s string) bool {
+	norm, _ := normalize(s)
+	if telegramPath.MatchString(norm) {
+		return true
+	}
+	for _, p := range keyPatterns {
+		if len(scan(norm, p.re, p.accept)) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 func findSecrets(s string) []span {
 	whole := func(_ string, m span) (span, bool) { return m, true }
-	// A prefix can also start an ordinary hyphenated name, so the match must
-	// look random as well.
-	token := func(s string, m span) (span, bool) {
-		return m, tokenStart(s, m.start) && (looksRandom(s[m.start:m.end]) || mixedCase(s[m.start+4:m.end]))
-	}
-	dashed := func(s string, m span) (span, bool) {
-		return m, tokenStart(s, m.start) && (looksRandom(s[m.start+3:m.end]) || mixedCase(s[m.start+3:m.end]) && strings.ContainsAny(s[m.start+3:m.end], "0123456789"))
-	}
 	bearerToken := func(s string, m span) (span, bool) {
 		return m, !isAlnum(before(s, m.start)) && looksRandom(s[m.start+len("bearer"):m.end])
 	}
@@ -137,12 +168,9 @@ func findSecrets(s string) []span {
 	}
 
 	var out []span
-	for _, p := range []struct {
-		re     *regexp.Regexp
-		accept func(string, span) (span, bool)
-	}{
-		{pemBlock, whole}, {pemCut, cutBlock}, {bearer, bearerToken}, {credentialLink, credentials}, {jwt, token}, {prefixedKey, token}, {dashKey, dashed},
-	} {
+	for _, p := range append([]secretPattern{
+		{pemBlock, whole}, {pemCut, cutBlock}, {bearer, bearerToken}, {credentialLink, credentials},
+	}, keyPatterns...) {
 		found := scan(s, p.re, p.accept)
 		out = append(out, found...)
 		s = blank(s, found)

@@ -22,11 +22,10 @@ import (
 )
 
 const (
-	maxBody = 1 << 20
 	// maxErrorBody leaves room for an error that repeats the query.
 	maxErrorBody = 64 << 10
 
-	// requestTimeout bounds one attempt, as in the router.
+	// requestTimeout bounds one attempt of a search, as in the router.
 	requestTimeout = 5 * time.Second
 	// maxRetries and retryBudget bound what a 429 can cost: the number of
 	// further attempts, and the total wait between them.
@@ -39,15 +38,16 @@ const (
 // MaxDuration is the longest Search can take.
 const MaxDuration = (1+maxRetries)*requestTimeout + retryBudget
 
-// ErrRefused is wrapped by the error for a search that Exa refuses, normally
-// because of what is in it. Trying again is no use. See refused for the doubt.
+// ErrRefused is wrapped by the error for a request that Exa refuses, normally
+// because of the query or the link in it. Trying again is no use. See refused for the doubt.
 var ErrRefused = errors.New("exa: search refused")
 
 // Client calls Exa. It is safe for concurrent use.
 type Client struct {
 	baseURL string
 	apiKey  string
-	http    *http.Client
+	http    *http.Client // for searches
+	fetch   *http.Client // for contents
 	sleep   func(context.Context, time.Duration) error
 }
 
@@ -60,24 +60,31 @@ func New(baseURL, apiKey string) (*Client, error) {
 	if apiKey == "" {
 		return nil, errors.New("exa: API key is empty")
 	}
+	// A redirect would send the query and the key to another host.
+	stay := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &Client{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		apiKey:  apiKey,
-		http: &http.Client{
-			Timeout: requestTimeout,
-			// A redirect would send the query and the key to another host.
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
-		sleep: sleep,
+		http:    &http.Client{Timeout: requestTimeout, CheckRedirect: stay},
+		fetch:   &http.Client{CheckRedirect: stay}, // Fetch sets a deadline
+		sleep:   sleep,
 	}, nil
 }
 
-// post sends one search, retrying when Exa answers 429. Exa limits the whole
+// call is one request to Exa.
+type call struct {
+	path    string
+	client  *http.Client
+	maxBody int // of a successful reply
+	payload []byte
+}
+
+// post makes a call, retrying when Exa answers 429. Exa limits the whole
 // team per second, so a short wait is usually enough.
-func (c *Client) post(ctx context.Context, payload []byte) ([]byte, error) {
+func (c *Client) post(ctx context.Context, call call) ([]byte, error) {
 	budget := retryBudget
 	for attempt := 0; ; attempt++ {
-		body, status, retryAfter, err := c.once(ctx, payload)
+		body, status, retryAfter, err := c.once(ctx, call)
 		if err != nil {
 			return nil, err
 		}
@@ -102,11 +109,11 @@ func (c *Client) post(ctx context.Context, payload []byte) ([]byte, error) {
 	}
 }
 
-// refused reports whether an error reply counts as the search's fault and not
+// refused reports whether an error reply counts as the request's fault and not
 // as a failure of Exa or our account. Exa answers 403 for prohibited content,
 // but also when the key lacks access, so there the tag in the body decides. A
 // 400 or 422 can also mean that Exa no longer accepts our request format; every
-// search then fails this way, which only an alert on the logged reason shows.
+// request then fails this way, which only an alert on the logged reason shows.
 func refused(status int, body []byte) bool {
 	switch status {
 	case http.StatusBadRequest, http.StatusUnprocessableEntity:
@@ -122,8 +129,8 @@ func refused(status int, body []byte) bool {
 
 // once makes one attempt. For a status other than 200, body is only the start
 // of the reply and must not reach an error or a log.
-func (c *Client) once(ctx context.Context, payload []byte) (body []byte, status int, retryAfter string, err error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/search", bytes.NewReader(payload))
+func (c *Client) once(ctx context.Context, call call) (body []byte, status int, retryAfter string, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+call.path, bytes.NewReader(call.payload))
 	if err != nil {
 		return nil, 0, "", errors.New("exa: cannot create request")
 	}
@@ -131,7 +138,7 @@ func (c *Client) once(ctx context.Context, payload []byte) (body []byte, status 
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("x-api-key", c.apiKey)
 
-	resp, err := c.http.Do(req)
+	resp, err := call.client.Do(req)
 	if err != nil {
 		return nil, 0, "", transportError(err)
 	}
@@ -142,11 +149,11 @@ func (c *Client) once(ctx context.Context, payload []byte) (body []byte, status 
 		body, _ = io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
 		return body, resp.StatusCode, resp.Header.Get("Retry-After"), nil
 	}
-	body, err = io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+	body, err = io.ReadAll(io.LimitReader(resp.Body, int64(call.maxBody)+1))
 	if err != nil {
 		return nil, 0, "", transportError(err)
 	}
-	if len(body) > maxBody {
+	if len(body) > call.maxBody {
 		return nil, 0, "", errors.New("exa: response too large")
 	}
 	return body, http.StatusOK, "", nil

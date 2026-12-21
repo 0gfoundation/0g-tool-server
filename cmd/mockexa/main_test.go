@@ -38,6 +38,20 @@ func TestMock(t *testing.T) {
 	if b := call("POST", "/search", "last", 200).Body.String(); !strings.Contains(b, `"results":[]`) {
 		t.Errorf("empty body = %s", b)
 	}
+	const page = `{"urls":["https://example.com/a?b=1&c=2"]}`
+	if b := call("POST", "/contents", page, 200).Body.String(); !strings.Contains(b, `"text":""`) {
+		t.Errorf("empty page = %s", b)
+	}
+	call("POST", "/mock/mode?mode=unavailable", "", 204)
+	if b := call("POST", "/contents", page, 200).Body.String(); !strings.Contains(b, `"results":[]`) || !strings.Contains(b, "CRAWL_NOT_FOUND") {
+		t.Errorf("unavailable page = %s", b)
+	}
+	for mode, status := range map[string]int{"429": 429, "500": 500, "prohibited": 403, "ok": 200} {
+		call("POST", "/mock/mode?mode="+mode, "", 204)
+		if b := call("POST", "/contents", page, status).Body.String(); mode == "ok" && !strings.Contains(b, "Text of the mock page.") {
+			t.Errorf("page = %s", b)
+		}
+	}
 	call("POST", "/mock/mode?mode=other", "", 400)
 	call("POST", "/mock/mode?mode=429&times=0", "", 400)
 	if b := call("GET", "/mock/requests", "", 200).Body.String(); !strings.Contains(b, `"body":"first"`) || !strings.Contains(b, `"body":"last"`) {
