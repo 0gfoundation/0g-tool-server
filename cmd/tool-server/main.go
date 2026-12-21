@@ -20,14 +20,16 @@ import (
 
 	"github.com/0gfoundation/0g-tool-server/internal/exa"
 	"github.com/0gfoundation/0g-tool-server/internal/server"
+	"github.com/0gfoundation/0g-tool-server/internal/tool"
+	"github.com/0gfoundation/0g-tool-server/internal/websearch"
 )
 
-const (
+// Variables only so that a test can shorten them.
+var (
 	readTimeout = 10 * time.Second
-	// shutdownTimeout lets the slowest search finish. The container needs a stop
-	// timeout above it (compose: stop_grace_period: 20s); Docker's default is
-	// shorter and would cut such a search off.
-	shutdownTimeout = exa.MaxDuration + time.Second
+	// writeMargin and shutdownMargin come on top of the slowest tool.
+	writeMargin    = 3 * time.Second
+	shutdownMargin = time.Second
 )
 
 func main() {
@@ -55,11 +57,19 @@ func run(ctx context.Context, getenv func(string) string, log *slog.Logger, read
 		return fmt.Errorf("EXA_BASE_URL: %w", err)
 	}
 
-	ln, err := net.Listen("tcp", or(getenv("LISTEN_ADDR"), ":8080"))
+	return serve(ctx, or(getenv("LISTEN_ADDR"), ":8080"), log, ready,
+		websearch.New(client),
+	)
+}
+
+// serve offers tools on addr until ctx ends.
+func serve(ctx context.Context, addr string, log *slog.Logger, ready func(net.Addr), tools ...tool.Tool) error {
+	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
-	srv := newHTTPServer(server.New(client, log), log)
+	slowest := maxDuration(tools)
+	srv := newHTTPServer(server.New(log, tools...), slowest, log)
 
 	served := make(chan error, 1)
 	go func() { served <- srv.Serve(ln) }()
@@ -74,18 +84,32 @@ func run(ctx context.Context, getenv func(string) string, log *slog.Logger, read
 	case <-ctx.Done():
 	}
 	log.Info("tool-server shutting down")
-	stopCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	stopCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout(slowest))
 	defer cancel()
 	return srv.Shutdown(stopCtx)
 }
 
-func newHTTPServer(h http.Handler, log *slog.Logger) *http.Server {
+// maxDuration is the longest that any of tools can take.
+func maxDuration(tools []tool.Tool) time.Duration {
+	var d time.Duration
+	for _, t := range tools {
+		d = max(d, t.MaxDuration())
+	}
+	return d
+}
+
+// shutdownTimeout lets the slowest tool finish. The container needs a stop
+// timeout above it (compose: stop_grace_period, see README.md); Docker's
+// default is shorter and would cut such a request off.
+func shutdownTimeout(slowest time.Duration) time.Duration { return slowest + shutdownMargin }
+
+func newHTTPServer(h http.Handler, slowest time.Duration, log *slog.Logger) *http.Server {
 	return &http.Server{
 		Handler:           h,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       readTimeout,
 		// Counted from the end of the request headers.
-		WriteTimeout: readTimeout + exa.MaxDuration + 3*time.Second,
+		WriteTimeout: readTimeout + slowest + writeMargin,
 		IdleTimeout:  time.Minute,
 		// Handler panics are recovered in the server package, so what is left
 		// to log here is connection trouble, without content.
