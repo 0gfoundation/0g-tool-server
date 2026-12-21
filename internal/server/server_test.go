@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/0gfoundation/0g-tool-server/internal/exa"
+	"github.com/0gfoundation/0g-tool-server/internal/websearch"
 )
 
 // marker is in every query and every upstream body; it may appear only in a
@@ -46,10 +47,10 @@ func do(t *testing.T, h http.HandlerFunc, body string) result {
 	return res
 }
 
-func serve(s Searcher, body string) (int, string, string) {
+func serve(s websearch.Searcher, body string) (int, string, string) {
 	var log bytes.Buffer
 	w := httptest.NewRecorder()
-	New(s, slog.New(slog.NewJSONHandler(&log, nil))).
+	New(slog.New(slog.NewJSONHandler(&log, nil)), websearch.New(s)).
 		ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/tools/run", strings.NewReader(body)))
 	if ct := w.Header().Get("Content-Type"); ct != "application/json" {
 		panic("Content-Type is " + ct)
@@ -236,7 +237,7 @@ func TestCallerGone(t *testing.T) {
 	cancel()
 	s := ctxFunc(func(ctx context.Context) error { return ctx.Err() })
 	var log bytes.Buffer
-	New(s, slog.New(slog.NewJSONHandler(&log, nil))).ServeHTTP(httptest.NewRecorder(),
+	New(slog.New(slog.NewJSONHandler(&log, nil)), websearch.New(s)).ServeHTTP(httptest.NewRecorder(),
 		httptest.NewRequest(http.MethodPost, "/tools/run", strings.NewReader(search(marker))).WithContext(ctx))
 	if r := logged(t, log.String())["reason"]; r != context.Canceled.Error() {
 		t.Errorf("reason = %q", r)
@@ -249,7 +250,7 @@ func (f ctxFunc) Search(ctx context.Context, _ string) ([]exa.Result, error) { r
 
 func TestOtherRoutes(t *testing.T) {
 	var log bytes.Buffer
-	h := New(nil, slog.New(slog.NewJSONHandler(&log, nil)))
+	h := New(slog.New(slog.NewJSONHandler(&log, nil)))
 	for _, c := range []struct {
 		method, path string
 		status       int
