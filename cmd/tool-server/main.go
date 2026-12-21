@@ -21,6 +21,7 @@ import (
 	"github.com/0gfoundation/0g-tool-server/internal/exa"
 	"github.com/0gfoundation/0g-tool-server/internal/server"
 	"github.com/0gfoundation/0g-tool-server/internal/tool"
+	"github.com/0gfoundation/0g-tool-server/internal/webfetch"
 	"github.com/0gfoundation/0g-tool-server/internal/websearch"
 )
 
@@ -57,9 +58,15 @@ func run(ctx context.Context, getenv func(string) string, log *slog.Logger, read
 		return fmt.Errorf("EXA_BASE_URL: %w", err)
 	}
 
-	return serve(ctx, or(getenv("LISTEN_ADDR"), ":8080"), log, ready,
+	return serve(ctx, or(getenv("LISTEN_ADDR"), ":8080"), log, ready, allTools(client)...)
+}
+
+// allTools lists the tools of the service.
+func allTools(client *exa.Client) []tool.Tool {
+	return []tool.Tool{
 		websearch.New(client),
-	)
+		webfetch.New(client),
+	}
 }
 
 // serve offers tools on addr until ctx ends.

@@ -53,6 +53,24 @@ func TestTimeouts(t *testing.T) {
 	}
 }
 
+// TestAllTools checks that the service offers each tool and allows for the time
+// that it takes.
+func TestAllTools(t *testing.T) {
+	longest := map[string]time.Duration{"web-search": exa.MaxDuration, "web-fetch": exa.MaxFetchDuration}
+	tools := allTools(nil)
+	if len(tools) != len(longest) {
+		t.Errorf("%d tools, want %d", len(tools), len(longest))
+	}
+	for _, tl := range tools {
+		if d, ok := longest[tl.Name()]; !ok || tl.MaxDuration() != d {
+			t.Errorf("%s takes up to %v, want %v", tl.Name(), tl.MaxDuration(), d)
+		}
+	}
+	if d := maxDuration(tools); d != 20*time.Second {
+		t.Errorf("maxDuration = %v", d)
+	}
+}
+
 // TestShutdown stops the server during a request, which must still be answered.
 func TestShutdown(t *testing.T) {
 	ctx, stop := context.WithCancel(context.Background())
