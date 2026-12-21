@@ -155,7 +155,9 @@ func TestErrors(t *testing.T) {
 		{"401 characters", search(marker + strings.Repeat("搜", 401-len(marker))), unused, 400, "invalid_tool_input", "web-search"},
 		{"nothing left", search(marker + "@example.com"), unused, 400, "query_empty_after_redaction", "web-search"},
 		{"exa 500", search(marker), echo(500), 502, "tool_backend_failed", "web-search"},
-		{"exa 400", search(marker), echo(400), 502, "tool_backend_failed", "web-search"},
+		{"exa 401", search(marker), echo(401), 502, "tool_backend_failed", "web-search"},
+		{"exa 400", search(marker), echo(400), 400, "invalid_tool_input", "web-search"},
+		{"exa 403 for the content", search(marker), answer(403, `{"error":"`+marker+`","tag":"PROHIBITED_CONTENT"}`), 400, "invalid_tool_input", "web-search"},
 		{"exa 429", search(marker), func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Retry-After", "0")
 			echo(429)(w, nil)
@@ -165,6 +167,9 @@ func TestErrors(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			res := do(t, c.exa, c.body)
 			checkError(t, res.status, res.body, res.log, c.status, c.code, c.tool)
+			if fromExa := strings.HasPrefix(c.name, "exa "); fromExa != (logged(t, res.log)["reason"] != "") {
+				t.Errorf("log = %s, want a reason: %t", res.log, fromExa)
+			}
 		})
 	}
 }
@@ -190,7 +195,10 @@ func checkError(t *testing.T, status int, body, log string, wantStatus int, code
 	if line["status"] != float64(wantStatus) || line["code"] != code || line["tool"] != tool || line["units"] != 0.0 {
 		t.Errorf("log = %s", log)
 	}
-	if (wantStatus == 502) != (line["reason"] != "") {
+	// A cause is logged for a 502, and for a 400 only when it came from Exa.
+	reason, _ := line["reason"].(string)
+	refused := strings.HasPrefix(reason, "exa: search refused")
+	if wantStatus == 502 && (reason == "" || refused) || wantStatus != 502 && reason != "" && !refused {
 		t.Errorf("reason = %q", line["reason"])
 	}
 	if strings.Contains(body+log, marker) {
