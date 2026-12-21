@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	stdlog "log"
 	"log/slog"
@@ -14,6 +15,8 @@ import (
 	"time"
 
 	"github.com/0gfoundation/0g-tool-server/internal/exa"
+	"github.com/0gfoundation/0g-tool-server/internal/tool"
+	"github.com/0gfoundation/0g-tool-server/internal/websearch"
 )
 
 func env(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
@@ -37,9 +40,13 @@ func TestBadConfig(t *testing.T) {
 }
 
 func TestTimeouts(t *testing.T) {
-	s := newHTTPServer(nil, slog.Default())
-	if shutdownTimeout < exa.MaxDuration {
-		t.Errorf("shutdownTimeout = %v", shutdownTimeout)
+	slowest := maxDuration([]tool.Tool{websearch.New(nil)})
+	s := newHTTPServer(nil, slowest, slog.Default())
+	if d := shutdownTimeout(slowest); d < exa.MaxDuration || d != 18*time.Second {
+		t.Errorf("shutdownTimeout = %v", d)
+	}
+	if s.WriteTimeout != 30*time.Second {
+		t.Errorf("WriteTimeout = %v", s.WriteTimeout)
 	}
 	if s.ReadHeaderTimeout <= 0 || s.ReadTimeout <= 0 || s.IdleTimeout <= 0 || s.WriteTimeout < s.ReadTimeout+exa.MaxDuration {
 		t.Errorf("timeouts = %v %v %v %v", s.ReadHeaderTimeout, s.ReadTimeout, s.WriteTimeout, s.IdleTimeout)
@@ -80,5 +87,46 @@ func TestShutdown(t *testing.T) {
 	}
 	if strings.Contains(log.String(), "secret-key-value") {
 		t.Errorf("the key leaked: %s", &log)
+	}
+}
+
+type slowTool struct {
+	name    string
+	d       time.Duration
+	started func()
+}
+
+func (s slowTool) Name() string               { return s.name }
+func (slowTool) MaxInput() int                { return 100 }
+func (s slowTool) MaxDuration() time.Duration { return s.d }
+func (s slowTool) Run(context.Context, json.RawMessage) (tool.Result, error) {
+	s.started()
+	time.Sleep(s.d)
+	return tool.Result{Output: "done", Units: 1}, nil
+}
+
+// TestSlowestTool stops the server while its slowest tool uses all of its time.
+// Without that time, both the write timeout and the shutdown would cut it off.
+func TestSlowestTool(t *testing.T) {
+	defer func(r, w, s time.Duration) { readTimeout, writeMargin, shutdownMargin = r, w, s }(readTimeout, writeMargin, shutdownMargin)
+	readTimeout, writeMargin, shutdownMargin = 200*time.Millisecond, 200*time.Millisecond, 400*time.Millisecond
+
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	addr, done := make(chan net.Addr, 1), make(chan error, 1)
+	go func() {
+		done <- serve(ctx, "127.0.0.1:0", slog.New(slog.NewJSONHandler(io.Discard, nil)), func(a net.Addr) { addr <- a },
+			slowTool{"slow", time.Second, stop}, slowTool{"quick", time.Millisecond, func() {}})
+	}()
+	resp, err := http.Post("http://"+(<-addr).String()+"/tools/run", "application/json", strings.NewReader(`{"model":"slow","input":{}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if body, err := io.ReadAll(resp.Body); err != nil || !strings.Contains(string(body), `"output":"done"`) {
+		t.Errorf("response = %d %s, %v", resp.StatusCode, body, err)
+	}
+	if err := <-done; err != nil {
+		t.Errorf("serve = %v", err)
 	}
 }

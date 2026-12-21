@@ -12,9 +12,14 @@ plain HTTP, so it must only be reachable from inside the CVM.
 | --- | --- |
 | `cmd/tool-server` | the service: configuration, start and shutdown |
 | `cmd/mockexa` | a stand-in for the Exa API, for tests only; never send it real queries |
-| `internal/server` | HTTP interface, errors and logging |
+| `internal/server` | HTTP interface, picking the tool by `model`, errors and logging |
+| `internal/tool` | what a tool is, and its errors |
+| `internal/websearch` | the web search tool |
 | `internal/exa` | Exa client: retries, timeouts, result clean-up |
 | `internal/redact` | removes personal data and secrets from a query |
+
+To add a tool, write a package that implements `tool.Tool` and add it to the
+list in `cmd/tool-server`. Tools do not import each other.
 
 Inside `internal/redact`:
 
@@ -69,8 +74,9 @@ Errors are `{"error": {"message": "…", "type": "…", "code": "…"}}`:
 | `EXA_BASE_URL` | `https://api.exa.ai` | point it at `mockexa` in tests |
 | `LISTEN_ADDR` | `:8080` | |
 
-A search can take 17 seconds, so the container needs a stop timeout above that
-(compose: `stop_grace_period: 20s`).
+On shutdown the server waits for its slowest tool (`MaxDuration`) plus one
+second. The container needs a stop timeout above that: with web search, which
+can take 17 seconds, `stop_grace_period: 20s` in compose.
 
 ## Development
 
