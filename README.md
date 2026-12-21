@@ -1,7 +1,8 @@
 # 0g-tool-server
 
-Runs the tools of 0G Private Computer inside a TEE. The first one is web
-search: it redacts the query, sends it to Exa and returns the results.
+Runs the tools of 0G Private Computer inside a TEE. Web search redacts the
+query, sends it to Exa and returns the results. Web fetch checks a link, has
+Exa read the page and returns its text.
 
 It sits behind the broker in the same CVM. It has no authentication and speaks
 plain HTTP, so it must only be reachable from inside the CVM.
@@ -15,8 +16,9 @@ plain HTTP, so it must only be reachable from inside the CVM.
 | `internal/server` | HTTP interface, picking the tool by `model`, errors and logging |
 | `internal/tool` | what a tool is, and its errors |
 | `internal/websearch` | the web search tool |
-| `internal/exa` | Exa client: retries, timeouts, result clean-up |
-| `internal/redact` | removes personal data and secrets from a query |
+| `internal/webfetch` | the web fetch tool; `link.go` decides which links are allowed |
+| `internal/exa` | Exa client: retries, timeouts, result clean-up; one file per Exa API |
+| `internal/redact` | removes personal data and secrets from a query, finds keys in a link |
 | `dev-machine` | integration test behind the real broker, on a Mac or a TDX machine |
 
 To add a tool, write a package that implements `tool.Tool` and add it to the
@@ -36,7 +38,7 @@ Inside `internal/redact`:
 
 `GET /healthz` answers `ok`.
 
-`POST /tools/run`:
+`POST /tools/run`, for web search:
 
 ```json
 {"model": "web-search", "input": {"query": "latest stable Python release"}}
@@ -58,11 +60,46 @@ The query is 1 to 400 characters. `sent_query` is what Exa received, and
 `redactions` lists the type and count of what was removed. `units` is 1 with
 results and 0 without.
 
+For web fetch:
+
+```json
+{"model": "web-fetch", "input": {"url": "https://example.com/", "max_chars": 20000}}
+```
+
+```json
+{
+  "model": "web-fetch",
+  "output": {"url": "https://example.com/", "title": "…", "text": "…", "truncated": false},
+  "usage": {"units": 1}
+}
+```
+
+`max_chars` is 1 to 100000 and may be left out (20000). `truncated` means that
+the page has, or may have, more text. A page that cannot be opened or has no text is not an
+error: the answer is a 200 with an empty `text`, `"error": "page_unavailable"`
+and 0 units.
+
+A link is refused, never changed. It must be `http` or `https` and at most 2048
+characters. Refused are:
+
+- a user name or password in the link;
+- `localhost`, private and other non-public addresses, and names that only
+  exist inside a network (`router`, `db.internal`). A public name that resolves
+  to a private address is not noticed;
+- a parameter named like a secret (`token=…`, `api_key=…`, `X-Amz-Signature=…`),
+  in the query or the fragment. Without a `=` it is just a word: `#api-key` is
+  fine;
+- a key with a known prefix, anywhere in the link.
+
+The last two and the user name are also found when escaped, up to 5 times over.
+
+64 hex digits are fine: links to transactions have them.
+
 Errors are `{"error": {"message": "…", "type": "…", "code": "…"}}`:
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| 400 | `invalid_tool_input` | malformed request, query length, or a query Exa refuses (such as prohibited content) |
+| 400 | `invalid_tool_input` | malformed request, query length, a refused link, or a query or link Exa refuses (such as prohibited content) |
 | 400 | `query_empty_after_redaction` | nothing left to search for |
 | 404 | `unknown_tool` | unknown `model` |
 | 502 | `tool_backend_failed` | Exa failed or timed out |
@@ -76,8 +113,8 @@ Errors are `{"error": {"message": "…", "type": "…", "code": "…"}}`:
 | `LISTEN_ADDR` | `:8080` | |
 
 On shutdown the server waits for its slowest tool (`MaxDuration`) plus one
-second. The container needs a stop timeout above that: with web search, which
-can take 17 seconds, `stop_grace_period: 20s` in compose.
+second. The container needs a stop timeout above that: with web fetch, which
+can take 20 seconds, `stop_grace_period: 25s` in compose.
 
 ## Images
 
@@ -107,7 +144,7 @@ docker build --platform linux/amd64 --target mockexa -t mockexa .
 
 ## Rules to keep
 
-- Queries, results, URLs and upstream replies never go into logs or error
+- Queries, links, pages, results, URLs and upstream replies never go into logs or error
   messages. Logs hold the tool name, status, error code, a fixed-text
   reason, duration, units and the type and count of redactions.
 - Redaction reduces leaks; it does not catch everything. Do not describe it as

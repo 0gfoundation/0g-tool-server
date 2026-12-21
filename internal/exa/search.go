@@ -12,6 +12,7 @@ const (
 	searchType     = "auto"
 	maxResults     = 5
 	highlightChars = 800
+	maxBody        = 1 << 20
 )
 
 // Result is one search result.
@@ -61,7 +62,7 @@ func (c *Client) Search(ctx context.Context, query string) ([]Result, error) {
 	if err != nil {
 		return nil, errors.New("exa: cannot encode request")
 	}
-	body, err := c.post(ctx, payload)
+	body, err := c.post(ctx, call{"/search", c.http, maxBody, payload})
 	if err != nil {
 		return nil, err
 	}
