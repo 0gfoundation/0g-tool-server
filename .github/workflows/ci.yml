@@ -23,3 +23,37 @@ jobs:
       - uses: actions/checkout@v4
       - run: docker build --platform linux/amd64 --target tool-server .
       - run: docker build --platform linux/amd64 --target mockexa .
+
+  # Publishes the production images of a commit on main. mockexa is for tests
+  # and is never published. Deploy by the digest in the job summary, not by tag.
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [test, image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [tool-server]
+    env:
+      IMAGE: ghcr.io/0gfoundation/0g-tool-server/${{ matrix.target }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Log in to GHCR
+        env:
+          TOKEN: ${{ github.token }}
+        run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Build and push
+        run: |
+          docker buildx build --platform linux/amd64 --target "$TARGET" \
+            --provenance=false --push --metadata-file meta.json \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$IMAGE:$GITHUB_SHA" .
+          digest=$(jq -er '."containerimage.digest"' meta.json)
+          echo "\`$IMAGE@$digest\`" >> "$GITHUB_STEP_SUMMARY"
