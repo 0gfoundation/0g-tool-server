@@ -1,0 +1,84 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"io"
+	stdlog "log"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/0gfoundation/0g-tool-server/internal/exa"
+)
+
+func env(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+
+func TestBadConfig(t *testing.T) {
+	for name, m := range map[string]map[string]string{
+		"no key":       {},
+		"blank key":    {"EXA_API_KEY": " \n"},
+		"bad base URL": {"EXA_API_KEY": "secret-key-value", "EXA_BASE_URL": "api.exa.ai"},
+		"bad address":  {"EXA_API_KEY": "secret-key-value", "LISTEN_ADDR": "nowhere"},
+	} {
+		var log bytes.Buffer
+		err := run(context.Background(), env(m), slog.New(slog.NewJSONHandler(&log, nil)), nil)
+		if err == nil {
+			t.Fatalf("%s: run succeeded", name)
+		}
+		if strings.Contains(err.Error()+log.String(), "secret-key-value") {
+			t.Errorf("%s: the key leaked: %v %s", name, err, &log)
+		}
+	}
+}
+
+func TestTimeouts(t *testing.T) {
+	s := newHTTPServer(nil, slog.Default())
+	if shutdownTimeout < exa.MaxDuration {
+		t.Errorf("shutdownTimeout = %v", shutdownTimeout)
+	}
+	if s.ReadHeaderTimeout <= 0 || s.ReadTimeout <= 0 || s.IdleTimeout <= 0 || s.WriteTimeout < s.ReadTimeout+exa.MaxDuration {
+		t.Errorf("timeouts = %v %v %v %v", s.ReadHeaderTimeout, s.ReadTimeout, s.WriteTimeout, s.IdleTimeout)
+	}
+}
+
+// TestShutdown stops the server during a request, which must still be answered.
+func TestShutdown(t *testing.T) {
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		stop()
+		time.Sleep(200 * time.Millisecond)
+		io.WriteString(w, `{"results":[]}`)
+	}))
+	defer fake.Close()
+
+	var log bytes.Buffer
+	addr, done := make(chan net.Addr, 1), make(chan error, 1)
+	go func() {
+		done <- run(ctx, env(map[string]string{"EXA_API_KEY": "secret-key-value", "EXA_BASE_URL": fake.URL, "LISTEN_ADDR": "127.0.0.1:0"}),
+			slog.New(slog.NewJSONHandler(&log, nil)), func(a net.Addr) { addr <- a })
+	}()
+	resp, err := http.Post("http://"+(<-addr).String()+"/tools/run", "application/json",
+		strings.NewReader(`{"model":"web-search","input":{"query":"hello"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if body, err := io.ReadAll(resp.Body); err != nil || resp.StatusCode != 200 {
+		t.Errorf("response = %d %s, %v", resp.StatusCode, body, err)
+	}
+	if err := <-done; err != nil {
+		t.Errorf("run = %v", err)
+	}
+	if stdlog.Writer() != io.Discard {
+		t.Error("the standard logger is not silenced")
+	}
+	if strings.Contains(log.String(), "secret-key-value") {
+		t.Errorf("the key leaked: %s", &log)
+	}
+}

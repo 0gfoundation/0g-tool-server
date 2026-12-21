@@ -1,0 +1,223 @@
+package exa
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+const marker = "zqx-marker-7731"
+
+// newTest returns a client for h that records its waits instead of sleeping.
+func newTest(t *testing.T, h http.HandlerFunc) (*Client, *[]time.Duration) {
+	t.Helper()
+	srv := httptest.NewServer(h)
+	t.Cleanup(srv.Close)
+	c, err := New(srv.URL+"/", "test-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	waits := &[]time.Duration{}
+	c.sleep = func(_ context.Context, d time.Duration) error { *waits = append(*waits, d); return nil }
+	return c, waits
+}
+
+func wantErr(t *testing.T, err error, want string) {
+	t.Helper()
+	if err == nil || err.Error() != want {
+		t.Errorf("error = %v, want %q", err, want)
+	}
+}
+
+func TestNew(t *testing.T) {
+	for _, u := range []string{"", "api.exa.ai", "ftp://api.exa.ai", "https://", "http://a b\x7f"} {
+		if _, err := New(u, "k"); err == nil {
+			t.Errorf("New(%q) succeeded", u)
+		}
+	}
+	if _, err := New("https://api.exa.ai", ""); err == nil {
+		t.Error("New without a key succeeded")
+	}
+	if c, err := New("https://api.exa.ai", "k"); err != nil || c.http.Timeout != 5*time.Second {
+		t.Errorf("New = %+v, %v; want a timeout of 5s", c, err)
+	}
+}
+
+func TestSearch(t *testing.T) {
+	c, _ := newTest(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/search" || r.Header.Get("x-api-key") != "test-key" || r.Header.Get("Content-Type") != "application/json" {
+			t.Errorf("request = %s %s %v", r.Method, r.URL.Path, r.Header)
+		}
+		body, _ := io.ReadAll(r.Body)
+		want := `{"query":"go release","type":"auto","numResults":5,"contents":{"highlights":{"query":"go release","maxCharacters":800}}}`
+		if string(body) != want {
+			t.Errorf("body = %s\nwant   %s", body, want)
+		}
+		io.WriteString(w, `{"results":[
+			{"title":"A","url":"https://a","highlights":[" one ","two "],"text":"unused","publishedDate":"2026-09-30T12:00:00.000Z"},
+			{"title":"B","url":"https://b","text":" body ","publishedDate":"2026-09-31"},
+			{"title":null,"url":"https://c","publishedDate":"2026"},
+			{"url":"https://d","publishedDate":null},{"url":"https://e"},{"url":"https://sixth"}]}`)
+	})
+	got, err := c.Search(context.Background(), "go release")
+	want := []Result{
+		{"A", "https://a", "one  two", "2026-09-30"}, {"B", "https://b", "body", ""}, {URL: "https://c"}, {URL: "https://d"}, {URL: "https://e"},
+	}
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Errorf("Search = %+v, %v\nwant     %+v", got, err, want)
+	}
+}
+
+func TestRetry(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		refusals   int // 429s before a success
+		retryAfter string
+		attempts   int
+		waits      []time.Duration // nil: only the bounds are checked
+		ok         bool
+	}{
+		{"one", 1, "1", 2, []time.Duration{time.Second}, true},
+		{"two, using up the budget", 2, "1", 3, []time.Duration{time.Second, time.Second}, true},
+		{"second wait over the budget", 2, "2", 2, []time.Duration{2 * time.Second}, false},
+		{"three", 3, "0", 3, []time.Duration{0, 0}, false},
+		{"longer than the budget", 1, "3", 1, []time.Duration{}, false},
+		{"no header", 2, "", 3, nil, true},
+		{"bad header", 1, "soon", 1, []time.Duration{}, false},
+		{"negative header", 1, "-1", 1, []time.Duration{}, false},
+		{"huge header", 1, "9223372036854775807", 1, []time.Duration{}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			attempts := 0
+			client, waits := newTest(t, func(w http.ResponseWriter, r *http.Request) {
+				if body, _ := io.ReadAll(r.Body); !strings.Contains(string(body), marker) {
+					t.Errorf("attempt without its body: %s", body)
+				}
+				if attempts++; attempts <= c.refusals {
+					if c.retryAfter != "" {
+						w.Header().Set("Retry-After", c.retryAfter)
+					}
+					w.WriteHeader(http.StatusTooManyRequests)
+					io.WriteString(w, marker)
+					return
+				}
+				io.WriteString(w, `{"results":[]}`)
+			})
+			got, err := client.Search(context.Background(), marker)
+			if c.ok && (err != nil || got == nil) {
+				t.Errorf("Search = %v, %v", got, err)
+			}
+			if !c.ok {
+				wantErr(t, err, "exa: status 429")
+			}
+			if attempts != c.attempts {
+				t.Errorf("attempts = %d, want %d", attempts, c.attempts)
+			}
+			if c.waits != nil && !reflect.DeepEqual(*waits, c.waits) {
+				t.Errorf("waits = %v, want %v", *waits, c.waits)
+			}
+			for i, w := range *waits {
+				if base := retryBackoff << i; c.waits == nil && (w < base || w > base*3/2) {
+					t.Errorf("wait %d = %v, want %v to %v", i, w, base, base*3/2)
+				}
+			}
+		})
+	}
+}
+
+func TestRetryWaitDate(t *testing.T) {
+	now := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	for _, d := range []time.Duration{time.Second, 0, -time.Minute} {
+		got, ok := retryWait(now.Add(d).Format(http.TimeFormat), 0, now)
+		if !ok || got != max(0, d) {
+			t.Errorf("date %v away: %v, %v", d, got, ok)
+		}
+	}
+}
+
+func TestRetryStopsWithContext(t *testing.T) {
+	c, _ := newTest(t, func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTooManyRequests) })
+	c.sleep = sleep
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, err := c.Search(ctx, marker)
+	wantErr(t, err, "exa: status 429")
+	if d := time.Since(start); d > 200*time.Millisecond {
+		t.Errorf("took %v", d)
+	}
+	if err := sleep(context.Background(), time.Millisecond); err != nil {
+		t.Error(err)
+	}
+}
+
+// TestErrors checks that whatever Exa does, the error is one of ours.
+func TestErrors(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		h    http.HandlerFunc
+		want string
+	}{
+		{"500", func(w http.ResponseWriter, r *http.Request) { http.Error(w, marker, 500) }, "exa: status 500"},
+		{"redirect", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/"+marker, 307) }, "exa: status 307"},
+		{"not json", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, marker) }, "exa: invalid response body"},
+		{"wrong type", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, `{"results":"`+marker+`"}`) }, "exa: invalid response body"},
+		{"no results field", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, `{"error":"`+marker+`"}`) }, "exa: response without results"},
+		{"too large", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, strings.Repeat(" ", maxBody+1)) }, "exa: response too large"},
+		{"timeout", func(w http.ResponseWriter, r *http.Request) { <-r.Context().Done() }, "exa: timeout"},
+		{"cut off", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "100")
+			io.WriteString(w, marker)
+		}, "exa: request failed"},
+		{"not http", func(w http.ResponseWriter, r *http.Request) {
+			conn, _, _ := w.(http.Hijacker).Hijack()
+			fmt.Fprint(conn, marker+"\r\n\r\n")
+			conn.Close()
+		}, "exa: request failed"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			client, _ := newTest(t, func(w http.ResponseWriter, r *http.Request) {
+				io.Copy(io.Discard, r.Body) // lets the server notice a closed connection
+				c.h(w, r)
+			})
+			client.http.Timeout = 300 * time.Millisecond
+			_, err := client.Search(context.Background(), marker)
+			wantErr(t, err, c.want)
+		})
+	}
+
+	c, _ := New("http://127.0.0.1:1/"+marker, "k")
+	_, err := c.Search(context.Background(), marker)
+	wantErr(t, err, "exa: cannot connect")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = c.Search(ctx, marker)
+	wantErr(t, err, "exa: canceled")
+	if errors.Unwrap(err) != nil {
+		t.Error("error wraps the original")
+	}
+}
+
+func TestSearchCutsLongContent(t *testing.T) {
+	long := strings.Repeat("字", highlightChars)
+	c, _ := newTest(t, func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, `{"results":[{"highlights":[%q]},{"highlights":[%q]},{"text":%q}]}`, long, long+"多", long+"多")
+	})
+	got, err := c.Search(context.Background(), "q")
+	if err != nil || len(got) != 3 {
+		t.Fatalf("Search = %d results, %v", len(got), err)
+	}
+	for i, r := range got {
+		if r.Content != long {
+			t.Errorf("result %d has %d characters, want %d", i, len([]rune(r.Content)), highlightChars)
+		}
+	}
+}
