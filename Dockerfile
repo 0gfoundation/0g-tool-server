@@ -1,6 +1,7 @@
 # No "syntax=" line: it would pull a frontend image that is not pinned.
 #
 #   docker build --platform linux/amd64 -t tool-server .
+#   docker build --platform linux/amd64 --target file-parser -t file-parser .
 #   docker build --platform linux/amd64 --target mockexa -t mockexa .
 
 # golang:1.26-alpine (1.26.12)
@@ -20,6 +21,16 @@ EXPOSE 8080
 FROM base AS mockexa
 COPY --from=build /out/mockexa /mockexa
 ENTRYPOINT ["/mockexa"]
+
+# alpine:3.25 (3.25.1). The files it parses are untrusted, so keep poppler up to
+# date. Alpine drops a package once it has a newer one: the build then fails
+# until the version here is raised. poppler-data is for Chinese, Japanese and
+# Korean PDFs that do not map their text to Unicode themselves.
+FROM alpine@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS file-parser
+RUN apk add --no-cache poppler-utils=25.12.0-r1 poppler-data=0.4.12-r0
+COPY --from=build /out/file-parser /file-parser
+USER 65532:65532
+ENTRYPOINT ["/file-parser"]
 
 # Last, so that it is the default.
 FROM base AS tool-server

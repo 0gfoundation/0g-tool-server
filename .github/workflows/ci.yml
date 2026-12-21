@@ -23,6 +23,11 @@ jobs:
       - uses: actions/checkout@v4
       - run: docker build --platform linux/amd64 --target tool-server .
       - run: docker build --platform linux/amd64 --target mockexa .
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: ./test-file-parser.sh
 
   # Publishes the production images of a commit on main. mockexa is for tests
   # and is never published. Deploy by the digest in the job summary, not by tag.

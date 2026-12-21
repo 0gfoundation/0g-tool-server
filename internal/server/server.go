@@ -7,6 +7,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -20,22 +21,41 @@ import (
 	"github.com/0gfoundation/0g-tool-server/internal/tool"
 )
 
+const (
+	// A body above largeBody, or of unknown size, needs one of largeSlots: it
+	// takes several times its size in memory while its tool runs. Waiting ones
+	// are not read, and give up after largeWait.
+	largeBody  = 1 << 20
+	largeSlots = 4
+	largeWait  = 5 * time.Second
+)
+
 // Server handles the tool requests.
 type Server struct {
 	tools map[string]tool.Tool
 	// maxBody is the largest MaxInput of all tools: the tool is only known once
 	// the body has been read. The few bytes around the input count too.
-	maxBody int
-	log     *slog.Logger
+	maxBody   int
+	large     chan struct{}
+	largeWait time.Duration
+	log       *slog.Logger
 }
 
 // New returns the handler for both routes, offering tools.
 func New(log *slog.Logger, tools ...tool.Tool) http.Handler {
-	s := &Server{tools: make(map[string]tool.Tool, len(tools)), log: log}
+	return newServer(log, tools...).handler()
+}
+
+func newServer(log *slog.Logger, tools ...tool.Tool) *Server {
+	s := &Server{tools: make(map[string]tool.Tool, len(tools)), large: make(chan struct{}, largeSlots), largeWait: largeWait, log: log}
 	for _, t := range tools {
 		s.tools[t.Name()] = t
 		s.maxBody = max(s.maxBody, t.MaxInput())
 	}
+	return s
+}
+
+func (s *Server) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /tools/run", s.run)
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -103,11 +123,37 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request, e *entry) (resp 
 		}
 	}()
 
+	start, ctx := time.Now(), r.Context()
+	if r.ContentLength > int64(s.maxBody) {
+		s.discard(r)
+		return nil, tool.InvalidInput("")
+	}
+	large := r.ContentLength < 0 || r.ContentLength > largeBody
+	if large {
+		timer := time.NewTimer(s.largeWait)
+		defer timer.Stop()
+		select {
+		case s.large <- struct{}{}:
+			defer func() { <-s.large }()
+		case <-timer.C:
+			s.discard(r)
+			return nil, tool.Busy("too many large requests")
+		}
+	}
+
+	waited := time.Since(start)
 	t, input, toolErr := s.parse(http.MaxBytesReader(w, r.Body, int64(s.maxBody)), e)
 	if toolErr != nil {
 		return nil, toolErr
 	}
-	res, err := t.Run(r.Context(), input)
+	if large {
+		// The wait counts: the callers' timeouts are built on MaxDuration. The
+		// time to receive the body does not: it has a limit of its own.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, t.MaxDuration()-waited)
+		defer cancel()
+	}
+	res, err := t.Run(ctx, input)
 	e.redactions = res.Redactions
 	if err != nil {
 		if !errors.As(err, &toolErr) {
@@ -117,6 +163,12 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request, e *entry) (resp 
 	}
 	e.units = res.Units
 	return &runResponse{Model: e.tool, Output: res.Output, Usage: usage{Units: res.Units}}, nil
+}
+
+// discard reads what is left of a body that is refused unread. Without it the
+// connection is reset while the caller still sends, and the answer is lost.
+func (s *Server) discard(r *http.Request) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(r.Body, 2*int64(s.maxBody)))
 }
 
 // parse returns the tool and its input. The tool name is checked before the

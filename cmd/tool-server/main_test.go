@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/0gfoundation/0g-tool-server/internal/exa"
+	"github.com/0gfoundation/0g-tool-server/internal/fileparse"
 	"github.com/0gfoundation/0g-tool-server/internal/tool"
 	"github.com/0gfoundation/0g-tool-server/internal/websearch"
 )
@@ -26,6 +27,7 @@ func TestBadConfig(t *testing.T) {
 		"no key":       {},
 		"blank key":    {"EXA_API_KEY": " \n"},
 		"bad base URL": {"EXA_API_KEY": "secret-key-value", "EXA_BASE_URL": "api.exa.ai"},
+		"bad parser":   {"EXA_API_KEY": "secret-key-value", "FILE_PARSER_SOCKET": "http://file-parser:8081"},
 		"bad address":  {"EXA_API_KEY": "secret-key-value", "LISTEN_ADDR": "nowhere"},
 	} {
 		var log bytes.Buffer
@@ -56,8 +58,12 @@ func TestTimeouts(t *testing.T) {
 // TestAllTools checks that the service offers each tool and allows for the time
 // that it takes.
 func TestAllTools(t *testing.T) {
-	longest := map[string]time.Duration{"web-search": exa.MaxDuration, "web-fetch": exa.MaxFetchDuration}
-	tools := allTools(nil)
+	longest := map[string]time.Duration{"web-search": exa.MaxDuration, "web-fetch": exa.MaxFetchDuration, "file-parse": 37 * time.Second}
+	files, err := fileparse.New("/run/file-parser/file-parser.sock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tools := allTools(nil, files)
 	if len(tools) != len(longest) {
 		t.Errorf("%d tools, want %d", len(tools), len(longest))
 	}
@@ -66,8 +72,9 @@ func TestAllTools(t *testing.T) {
 			t.Errorf("%s takes up to %v, want %v", tl.Name(), tl.MaxDuration(), d)
 		}
 	}
-	if d := maxDuration(tools); d != 20*time.Second {
-		t.Errorf("maxDuration = %v", d)
+	// README.md has the containers wait 40 seconds.
+	if d := shutdownTimeout(maxDuration(tools)); d != 38*time.Second {
+		t.Errorf("shutdownTimeout = %v", d)
 	}
 }
 
