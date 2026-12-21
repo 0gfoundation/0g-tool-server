@@ -1,0 +1,42 @@
+# From api/inference/integration/provider/config.tool.example.yaml, on the local
+# hardhat chain. The keys here are hardhat's published test keys: they are worth
+# nothing and must never be used on a real chain.
+interval:
+  autoSettleBufferTime: "60s"
+  forceSettlementProcessor: "10m"
+  settlementProcessor: "5m"
+
+contractAddress: "0x0165878A594ca255338adfa4d48449f69242Eb8F"
+network:
+  url: "http://hardhat:8545"
+  chainID: 31337
+  privateKeys:
+    - 59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d # account 1
+  transactionLimit: 5000000
+  gasEstimationBuffer: 100000
+
+database:
+  dsn: "root:123456@tcp(mysql:3306)/provider?parseTime=true"
+
+# debug logs more than production does, which makes the leak scan stricter.
+logger:
+  format: text
+  level: debug
+  path: ./logs/inference.log
+  rotationCount: 7
+
+service:
+  type: "tool"
+  providerType: "decentralized"
+  targetUrl: "http://tool-server:8080"
+  servingUrl: "http://broker:3080"
+  model: "web-search"
+  verifiability: "TeeML"
+  priceDenomination: "NATIVE"
+  inputPrice: "0"
+  outputPrice: "0"
+
+whitelist:
+  enabled: true
+  userAddresses:
+    - "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC" # account 2, the test client

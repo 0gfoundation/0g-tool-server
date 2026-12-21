@@ -1,0 +1,6 @@
+services:
+  broker:
+    environment:
+      NETWORK: phala
+    volumes:
+      - /var/run/dstack.sock:/var/run/dstack.sock

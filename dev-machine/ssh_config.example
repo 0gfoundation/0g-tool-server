@@ -1,0 +1,18 @@
+# Copy to ssh_config, fill in the machine, and run ssh and deploy.sh from this
+# directory. Put the host key in known_hosts only after its fingerprint matches
+# the one you were given by whoever created the machine.
+Host tee-dev
+  HostName <app-id>-22.<gateway-domain>
+  Port 443
+  User root
+  IdentityFile ~/.ssh/id_rsa
+  IdentitiesOnly yes
+  HostKeyAlgorithms ssh-ed25519
+  UserKnownHostsFile known_hosts
+  GlobalKnownHostsFile /dev/null
+  StrictHostKeyChecking yes
+  ForwardAgent no
+  ConnectTimeout 20
+  ServerAliveInterval 15
+  # An OpenSSL that has -verify_hostname: Homebrew's on a Mac, not Apple's.
+  ProxyCommand /opt/homebrew/bin/openssl s_client -quiet -connect %h:%p -servername %h -verify_return_error -verify_hostname %h 2>/dev/null

@@ -1,0 +1,7 @@
+# Machine addresses and host keys: see ssh_config.example.
+/ssh_config
+/known_hosts
+/.build/
+/.exa
+/.scan.*
+/reports/

@@ -1,0 +1,6 @@
+# For a Mac only. The broker's built-in mock TEE uses a key committed to its
+# repository, so what it signs or attests proves nothing.
+services:
+  broker:
+    environment:
+      NETWORK: hardhat

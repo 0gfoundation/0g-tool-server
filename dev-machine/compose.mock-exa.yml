@@ -1,0 +1,9 @@
+services:
+  tool-server:
+    environment:
+      EXA_API_KEY: mock-key
+      EXA_BASE_URL: http://mockexa:8080
+    depends_on: [mockexa]
+  mockexa:
+    image: mockexa:dev
+    platform: linux/amd64
