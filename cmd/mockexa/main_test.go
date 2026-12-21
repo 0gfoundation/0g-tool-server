@@ -30,6 +30,10 @@ func TestMock(t *testing.T) {
 	call("POST", "/mock/mode?mode=500", "", 204)
 	call("POST", "/search", "", 500)
 	call("POST", "/search", "", 500)
+	call("POST", "/mock/mode?mode=prohibited", "", 204)
+	if b := call("POST", "/search", "", 403).Body.String(); !strings.Contains(b, `"tag":"PROHIBITED_CONTENT"`) {
+		t.Errorf("prohibited body = %s", b)
+	}
 	call("POST", "/mock/mode?mode=empty", "", 204)
 	if b := call("POST", "/search", "last", 200).Body.String(); !strings.Contains(b, `"results":[]`) {
 		t.Errorf("empty body = %s", b)

@@ -6,7 +6,8 @@
 //	GET  /mock/requests                  the last requests, oldest first
 //	POST /mock/reset                     forgets the requests, back to mode ok
 //
-// Modes: ok, empty, 429, 500, timeout (no answer until the caller gives up).
+// Modes: ok, empty, prohibited (403 for the content), 429, 500, timeout (no
+// answer until the caller gives up).
 // With mode 429, &retry_after=S also sends a Retry-After header.
 package main
 
@@ -69,6 +70,9 @@ func (m *mock) search(w http.ResponseWriter, r *http.Request) {
 		}
 		w.WriteHeader(http.StatusTooManyRequests)
 		_, _ = w.Write(body) // an error that echoes the query must not leak it
+	case "prohibited":
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": string(body), "tag": "PROHIBITED_CONTENT"})
 	case "500":
 		w.WriteHeader(http.StatusInternalServerError)
 		_, _ = w.Write(body)
@@ -107,7 +111,7 @@ func (m *mock) setMode(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	mode, times := q.Get("mode"), 0
 	switch mode {
-	case "ok", "empty", "429", "500", "timeout":
+	case "ok", "empty", "prohibited", "429", "500", "timeout":
 	default:
 		http.Error(w, "unknown mode", http.StatusBadRequest)
 		return

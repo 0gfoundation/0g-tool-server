@@ -56,7 +56,7 @@ Errors are `{"error": {"message": "…", "type": "…", "code": "…"}}`:
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| 400 | `invalid_tool_input` | malformed request or query length |
+| 400 | `invalid_tool_input` | malformed request, query length, or a query Exa refuses (such as prohibited content) |
 | 400 | `query_empty_after_redaction` | nothing left to search for |
 | 404 | `unknown_tool` | unknown `model` |
 | 502 | `tool_backend_failed` | Exa failed or timed out |
@@ -86,7 +86,7 @@ docker build --platform linux/amd64 --target mockexa -t mockexa .
 ## Rules to keep
 
 - Queries, results, URLs and upstream replies never go into logs or error
-  messages. Logs hold the tool name, status, duration, units and the type and
-  count of redactions.
+  messages. Logs hold the tool name, status, error code, a fixed-text
+  reason, duration, units and the type and count of redactions.
 - Redaction reduces leaks; it does not catch everything. Do not describe it as
   complete.

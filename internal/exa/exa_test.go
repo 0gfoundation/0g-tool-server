@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -158,7 +159,12 @@ func TestRetryStopsWithContext(t *testing.T) {
 	}
 }
 
-// TestErrors checks that whatever Exa does, the error is one of ours.
+func reply(status int, body string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) { http.Error(w, body, status) }
+}
+
+// TestErrors checks that whatever Exa does, the error is one of ours, and that
+// none of these is tried again.
 func TestErrors(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -166,6 +172,22 @@ func TestErrors(t *testing.T) {
 		want string
 	}{
 		{"500", func(w http.ResponseWriter, r *http.Request) { http.Error(w, marker, 500) }, "exa: status 500"},
+		{"400", reply(400, marker), "exa: search refused: status 400"},
+		{"422", reply(422, marker), "exa: search refused: status 422"},
+		{"403 for the content", reply(403, `{"error":"`+marker+`","tag":"PROHIBITED_CONTENT"}`), "exa: search refused: status 403"},
+		{"403 with a long body", reply(403, `{"error":"`+strings.Repeat("x", maxErrorBody-100)+marker+`","tag":"PROHIBITED_CONTENT"}`), "exa: search refused: status 403"},
+		{"403 with an endless body", reply(403, `{"tag":"PROHIBITED_CONTENT"}`+strings.Repeat(" ", maxErrorBody)+marker), "exa: search refused: status 403"},
+		{"400 cut off", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(400)
+			io.WriteString(w, marker)
+		}, "exa: search refused: status 400"},
+		{"404", reply(404, marker), "exa: status 404"},
+		{"413", reply(413, marker), "exa: status 413"},
+		{"403 for the key", reply(403, `{"error":"`+marker+`","tag":"FORBIDDEN"}`), "exa: status 403"},
+		{"403 without json", reply(403, "PROHIBITED_CONTENT"), "exa: status 403"},
+		{"401", reply(401, `{"tag":"PROHIBITED_CONTENT"}`), "exa: status 401"},
+		{"402", reply(402, marker), "exa: status 402"},
 		{"redirect", func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/"+marker, 307) }, "exa: status 307"},
 		{"not json", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, marker) }, "exa: invalid response body"},
 		{"wrong type", func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, `{"results":"`+marker+`"}`) }, "exa: invalid response body"},
@@ -183,13 +205,21 @@ func TestErrors(t *testing.T) {
 		}, "exa: request failed"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
+			var attempts atomic.Int32
 			client, _ := newTest(t, func(w http.ResponseWriter, r *http.Request) {
+				attempts.Add(1)
 				io.Copy(io.Discard, r.Body) // lets the server notice a closed connection
 				c.h(w, r)
 			})
 			client.http.Timeout = 300 * time.Millisecond
 			_, err := client.Search(context.Background(), marker)
 			wantErr(t, err, c.want)
+			if refused := strings.HasPrefix(c.want, "exa: search refused"); errors.Is(err, ErrRefused) != refused {
+				t.Errorf("is ErrRefused = %t, want %t", !refused, refused)
+			}
+			if n := attempts.Load(); n != 1 {
+				t.Errorf("attempts = %d, want 1", n)
+			}
 		})
 	}
 

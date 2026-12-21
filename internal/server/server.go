@@ -8,6 +8,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -95,7 +96,7 @@ type entry struct {
 	tool       string // "" until the name is known to be one of ours
 	units      int
 	redactions []redact.Redaction
-	reason     string // cause of a 502
+	reason     string // cause of a 502, or of a query refused by Exa
 }
 
 func (s *Server) run(w http.ResponseWriter, r *http.Request) {
@@ -147,6 +148,11 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request, e *entry) (resp 
 	found, err := s.search.Search(r.Context(), clean.Query)
 	if err != nil {
 		e.reason = err.Error()
+		if errors.Is(err, exa.ErrRefused) {
+			// Not a 502: the router would count it against this server, and one
+			// caller repeating such a query could take the tool away from all.
+			return nil, errInvalidInput
+		}
 		return nil, errBackend
 	}
 	results := make([]searchResult, 0, len(found)) // never nil: encodes as []

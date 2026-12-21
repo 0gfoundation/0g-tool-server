@@ -25,6 +25,8 @@ const (
 	maxResults     = 5
 	highlightChars = 800
 	maxBody        = 1 << 20
+	// maxErrorBody leaves room for an error that repeats the query.
+	maxErrorBody = 64 << 10
 
 	// requestTimeout bounds one attempt, as in the router.
 	requestTimeout = 5 * time.Second
@@ -38,6 +40,10 @@ const (
 
 // MaxDuration is the longest Search can take.
 const MaxDuration = (1+maxRetries)*requestTimeout + retryBudget
+
+// ErrRefused is wrapped by the error for a search that Exa refuses, normally
+// because of what is in it. Trying again is no use. See refused for the doubt.
+var ErrRefused = errors.New("exa: search refused")
 
 // Result is one search result.
 type Result struct {
@@ -176,6 +182,9 @@ func (c *Client) post(ctx context.Context, payload []byte) ([]byte, error) {
 			return body, nil
 		}
 		statusErr := fmt.Errorf("exa: status %d", status)
+		if refused(status, body) {
+			return nil, fmt.Errorf("%w: status %d", ErrRefused, status)
+		}
 		if status != http.StatusTooManyRequests || attempt == maxRetries {
 			return nil, statusErr
 		}
@@ -190,7 +199,26 @@ func (c *Client) post(ctx context.Context, payload []byte) ([]byte, error) {
 	}
 }
 
-// once makes one attempt. body is set only for status 200.
+// refused reports whether an error reply counts as the search's fault and not
+// as a failure of Exa or our account. Exa answers 403 for prohibited content,
+// but also when the key lacks access, so there the tag in the body decides. A
+// 400 or 422 can also mean that Exa no longer accepts our request format; every
+// search then fails this way, which only an alert on the logged reason shows.
+func refused(status int, body []byte) bool {
+	switch status {
+	case http.StatusBadRequest, http.StatusUnprocessableEntity:
+		return true
+	case http.StatusForbidden:
+		var reply struct {
+			Tag string `json:"tag"`
+		}
+		return json.Unmarshal(body, &reply) == nil && reply.Tag == "PROHIBITED_CONTENT"
+	}
+	return false
+}
+
+// once makes one attempt. For a status other than 200, body is only the start
+// of the reply and must not reach an error or a log.
 func (c *Client) once(ctx context.Context, payload []byte) (body []byte, status int, retryAfter string, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/search", bytes.NewReader(payload))
 	if err != nil {
@@ -206,9 +234,10 @@ func (c *Client) once(ctx context.Context, payload []byte) (body []byte, status 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		// Drain a little so the connection can be reused for the retry.
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
-		return nil, resp.StatusCode, resp.Header.Get("Retry-After"), nil
+		// Reading it also lets the connection be reused for the retry. The
+		// status is known, so a reply that breaks off does not matter.
+		body, _ = io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
+		return body, resp.StatusCode, resp.Header.Get("Retry-After"), nil
 	}
 	body, err = io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil {
