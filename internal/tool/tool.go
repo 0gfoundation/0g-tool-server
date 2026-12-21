@@ -63,3 +63,10 @@ func InvalidInput(reason string) *Error {
 func BackendFailed(reason string) *Error {
 	return &Error{http.StatusBadGateway, "The tool backend failed.", "api_error", "tool_backend_failed", reason}
 }
+
+// Busy is the error for a request that got no turn in time. The router does not
+// count it against this server: one caller sending slow files could otherwise
+// take the tool away from all.
+func Busy(reason string) *Error {
+	return &Error{http.StatusTooManyRequests, "The tool is busy. Try again later.", "rate_limit_error", "tool_busy", reason}
+}

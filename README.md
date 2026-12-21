@@ -1,8 +1,10 @@
 # 0g-tool-server
 
-Runs the tools of 0G Private Computer inside a TEE. Web search redacts the
-query, sends it to Exa and returns the results. Web fetch checks a link, has
-Exa read the page and returns its text.
+Runs the tools of 0G Private Computer inside a TEE:
+
+- **web search** redacts the query, sends it to Exa and returns the results;
+- **web fetch** checks a link, has Exa read the page and returns its text;
+- **file parsing** turns a PDF or a text file into text. No file is kept.
 
 It sits behind the broker in the same CVM. It has no authentication and speaks
 plain HTTP, so it must only be reachable from inside the CVM.
@@ -12,11 +14,15 @@ plain HTTP, so it must only be reachable from inside the CVM.
 | Path | What it is |
 | --- | --- |
 | `cmd/tool-server` | the service: configuration, start and shutdown |
+| `cmd/file-parser` | turns PDFs into text, in a container of its own without a network; tool-server calls it over a Unix socket |
 | `cmd/mockexa` | a stand-in for the Exa API, for tests only; never send it real queries |
 | `internal/server` | HTTP interface, picking the tool by `model`, errors and logging |
 | `internal/tool` | what a tool is, and its errors |
 | `internal/websearch` | the web search tool |
 | `internal/webfetch` | the web fetch tool; `link.go` decides which links are allowed |
+| `internal/fileparse` | the file parsing tool: checks the file, calls file-parser, counts the pages |
+| `internal/pdftext` | runs poppler with limits; only for file-parser |
+| `internal/pdfgen` | writes the PDFs that the tests use |
 | `internal/exa` | Exa client: retries, timeouts, result clean-up; one file per Exa API |
 | `internal/redact` | removes personal data and secrets from a query, finds keys in a link |
 | `dev-machine` | integration test behind the real broker, on a Mac or a TDX machine |
@@ -38,7 +44,9 @@ Inside `internal/redact`:
 
 `GET /healthz` answers `ok`.
 
-`POST /tools/run`, for web search:
+`POST /tools/run` takes the tool as `model` and its `input`.
+
+### Web search
 
 ```json
 {"model": "web-search", "input": {"query": "latest stable Python release"}}
@@ -60,7 +68,7 @@ The query is 1 to 400 characters. `sent_query` is what Exa received, and
 `redactions` lists the type and count of what was removed. `units` is 1 with
 results and 0 without.
 
-For web fetch:
+### Web fetch
 
 ```json
 {"model": "web-fetch", "input": {"url": "https://example.com/", "max_chars": 20000}}
@@ -95,14 +103,46 @@ The last two and the user name are also found when escaped, up to 5 times over.
 
 64 hex digits are fine: links to transactions have them.
 
+### File parsing
+
+`file_data` is standard base64:
+
+```json
+{"model": "file-parse", "input": {"filename": "report.pdf", "file_data": "JVBERi0…"}}
+```
+
+```json
+{"model": "file-parse", "output": {"text": "…", "pages": 12, "truncated": false}, "usage": {"units": 12}}
+```
+
+- A file is at most 7 MiB, its name 1 to 255 characters. The content decides
+  what it is, not the name: a PDF starts with `%PDF`, and text is valid UTF-8
+  without NUL. A text file has 1 page and costs 1 unit.
+- The first 200 pages of a PDF are read, and at most 200,000 bytes of text are
+  returned. `pages` is the number of pages that the file says it has.
+  `truncated` says that something was left out, or that a page is missing in the
+  file. There is no sign of two kinds of damage: a page whose content is damaged
+  can come out blank, and pages beyond the number that the file says are not
+  read.
+- `units` counts the pages from the first to the last one with text in the
+  answer, blank ones in between included. Blank pages at the start and at the
+  end are neither returned nor counted.
+- A PDF that needs a password to be opened is refused. One that only restricts
+  printing or copying is read.
+
+### Errors
+
 Errors are `{"error": {"message": "…", "type": "…", "code": "…"}}`:
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| 400 | `invalid_tool_input` | malformed request, query length, a refused link, or a query or link Exa refuses (such as prohibited content) |
+| 400 | `invalid_tool_input` | malformed request, query length, a refused link, a file that is too large, or a query or link Exa refuses (such as prohibited content) |
 | 400 | `query_empty_after_redaction` | nothing left to search for |
+| 400 | `unsupported_file_type` | neither a PDF nor UTF-8 text |
+| 400 | `file_parse_failed` | the PDF is damaged, encrypted, has no text (a scan), needs too much memory, or takes over 30 seconds |
 | 404 | `unknown_tool` | unknown `model` |
-| 502 | `tool_backend_failed` | Exa failed or timed out |
+| 429 | `tool_busy` | no turn within 5 seconds: too many files or large requests are running |
+| 502 | `tool_backend_failed` | Exa or file-parser failed or timed out |
 
 ## Configuration
 
@@ -110,11 +150,82 @@ Errors are `{"error": {"message": "…", "type": "…", "code": "…"}}`:
 | --- | --- | --- |
 | `EXA_API_KEY` | none, required | never put it in an image, a log or this repository |
 | `EXA_BASE_URL` | `https://api.exa.ai` | point it at `mockexa` in tests |
+| `FILE_PARSER_SOCKET` | `/run/file-parser/file-parser.sock` | the Unix socket of file-parser; without a file-parser, only file parsing fails |
 | `LISTEN_ADDR` | `:8080` | |
 
+file-parser has only `FILE_PARSER_SOCKET`, with the same default.
+
 On shutdown the server waits for its slowest tool (`MaxDuration`) plus one
-second. The container needs a stop timeout above that: with web fetch, which
-can take 20 seconds, `stop_grace_period: 25s` in compose.
+second. The container needs a stop timeout above that: with file parsing, which
+can take 37 seconds, `stop_grace_period: 40s` in compose. The same goes for
+file-parser.
+
+A request above 1 MiB, or of unknown size (chunked), needs one of four slots, so
+that large files cannot use up the memory. It gets a 429 if none is free within 5
+seconds. A PDF may have to wait for file-parser as well, but for no more than 5
+seconds in all.
+
+### Running file-parser
+
+The files are untrusted, and a bug in poppler could let one take over the
+container. So it gets no network at all, and little else. tool-server reaches it
+over a Unix socket in a volume that both share:
+
+```yaml
+services:
+  tool-server:
+    volumes: ["parser-socket:/run/file-parser:ro"]
+    stop_grace_period: 40s
+  file-parser:
+    image: …
+    network_mode: none
+    volumes: ["parser-socket:/run/file-parser"]
+    user: "65532:65532"
+    read_only: true
+    tmpfs: ["/tmp:size=64m,mode=1777,noexec,nosuid,nodev"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpu_period: 100000
+    cpu_quota: 200000
+    mem_limit: 2304m
+    memswap_limit: 2304m
+    pids_limit: 64
+    stop_grace_period: 40s
+volumes:
+  parser-socket:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=64k,mode=0700,uid=65532,gid=65532,noexec,nosuid,nodev
+```
+
+- Both containers run as user 65532, which the options of the volume make its
+  owner: a plain volume belongs to root. The volume is in memory and too small
+  for files. Only the socket belongs there.
+- The containers can start and restart in any order. file-parser replaces a
+  socket that is left from an earlier run. While it is down, PDFs get a 502 and
+  everything else works.
+- This keeps a file that takes over file-parser away from every network and from
+  tool-server's own data. It could still read other PDFs while they are parsed,
+  put false text and page counts into answers, among them the text of others,
+  and block the socket's path. If you suspect that, take both containers down
+  and up again: restarting file-parser alone does not empty the volume.
+- The CPU limit is 2 cores. `cpus: 2` says the same but does not start on
+  dstack, where dockerd believes that there is only one core.
+- `/tmp` must be a tmpfs: files are written there while they are read. It holds
+  four files of 7 MiB.
+- The memory is four poppler processes of at most 512 MiB each, the files and
+  the service itself. `memswap_limit` keeps content from being swapped to disk.
+
+`POST /parse` takes the bytes of a PDF and answers
+`{"text": "…", "pages": 12, "cut": false}`, with a form feed after each page.
+`cut` is set above 512 KiB of text or if a page is missing. Errors are
+`{"error": "<reason>"}`: 422 for `unreadable`, `crashed` (mostly for lack of
+memory), `no_text` and `timeout`, 413 `too_large`, 503 `busy` after 5 seconds
+without a free slot (there are four), 500 `internal`. The header `Max-Wait-Ms`
+shortens the 5 seconds. `GET /healthz` answers `ok`.
+
+poppler is 25.12.0, from Alpine 3.25; the versions are pinned in `Dockerfile`.
 
 ## Images
 
@@ -139,13 +250,22 @@ go test -run '^$' -fuzz '^FuzzRedact$' -fuzztime 45s ./internal/redact
 go test -run '^$' -fuzz '^FuzzAdjacentNumbers$' -fuzztime 45s ./internal/redact
 
 docker build --platform linux/amd64 --target tool-server -t tool-server .
+docker build --platform linux/amd64 --target file-parser -t file-parser .
 docker build --platform linux/amd64 --target mockexa -t mockexa .
+```
+
+The tests of `internal/pdftext` and `cmd/file-parser` need poppler and are
+skipped without it. To run them in the image, without network access:
+
+```sh
+./test-file-parser.sh
 ```
 
 ## Rules to keep
 
-- Queries, links, pages, results, URLs and upstream replies never go into logs or error
-  messages. Logs hold the tool name, status, error code, a fixed-text
-  reason, duration, units and the type and count of redactions.
+- Queries, links, pages, results, URLs, file names, file contents and upstream
+  replies never go into logs or error messages. Logs hold the tool name,
+  status, error code, a fixed-text reason, duration, units and the type and
+  count of redactions.
 - Redaction reduces leaks; it does not catch everything. Do not describe it as
   complete.

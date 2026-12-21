@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/0gfoundation/0g-tool-server/internal/exa"
+	"github.com/0gfoundation/0g-tool-server/internal/fileparse"
 	"github.com/0gfoundation/0g-tool-server/internal/server"
 	"github.com/0gfoundation/0g-tool-server/internal/tool"
 	"github.com/0gfoundation/0g-tool-server/internal/webfetch"
@@ -58,14 +59,20 @@ func run(ctx context.Context, getenv func(string) string, log *slog.Logger, read
 		return fmt.Errorf("EXA_BASE_URL: %w", err)
 	}
 
-	return serve(ctx, or(getenv("LISTEN_ADDR"), ":8080"), log, ready, allTools(client)...)
+	files, err := fileparse.New(or(getenv("FILE_PARSER_SOCKET"), "/run/file-parser/file-parser.sock"))
+	if err != nil {
+		return fmt.Errorf("FILE_PARSER_SOCKET: %w", err)
+	}
+
+	return serve(ctx, or(getenv("LISTEN_ADDR"), ":8080"), log, ready, allTools(client, files)...)
 }
 
 // allTools lists the tools of the service.
-func allTools(client *exa.Client) []tool.Tool {
+func allTools(client *exa.Client, files *fileparse.Tool) []tool.Tool {
 	return []tool.Tool{
 		websearch.New(client),
 		webfetch.New(client),
+		files,
 	}
 }
 
