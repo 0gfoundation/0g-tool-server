@@ -37,12 +37,12 @@ func TestTool(t *testing.T) {
 		reason      string
 		maxChars    float64 // that Exa receives, if not 0
 	}{
-		{"page", ok, 200, page(marker), 200, `{"error":null,"text":"` + marker + `","title":"T ` + marker + `","truncated":false,"url":"` + link + `"}`, 1, "", 20001},
-		{"cut", `{"url":"` + link + `","max_chars":3}`, 200, page("abcd"), 200, `{"error":null,"text":"abc","title":"T ` + marker + `","truncated":true,"url":"` + link + `"}`, 1, "", 4},
-		{"most characters", `{"url":"` + link + `","max_chars":100000}`, 200, page("a"), 200, `{"error":null,"text":"a","title":"T ` + marker + `","truncated":false,"url":"` + link + `"}`, 1, "", 100001},
-		{"null max_chars", `{"url":"` + link + `","max_chars":null}`, 200, page("a"), 200, `{"error":null,"text":"a","title":"T ` + marker + `","truncated":false,"url":"` + link + `"}`, 1, "", 20001},
-		{"not opened", ok, 200, `{"results":[],"statuses":[{"id":"` + marker + `","status":"error"}]}`, 200, `{"error":"page_unavailable","text":"","title":"","truncated":false,"url":"` + link + `"}`, 0, "", 0},
-		{"no text", ok, 200, page(" "), 200, `{"error":"page_unavailable","text":"","title":"","truncated":false,"url":"` + link + `"}`, 0, "", 0},
+		{"page", ok, 200, page(marker), 200, `{"fetch_error":null,"text":"` + marker + `","title":"T ` + marker + `","truncated":false,"url":"` + link + `"}`, 1, "", 20001},
+		{"cut", `{"url":"` + link + `","max_chars":3}`, 200, page("abcd"), 200, `{"fetch_error":null,"text":"abc","title":"T ` + marker + `","truncated":true,"url":"` + link + `"}`, 1, "", 4},
+		{"most characters", `{"url":"` + link + `","max_chars":100000}`, 200, page("a"), 200, `{"fetch_error":null,"text":"a","title":"T ` + marker + `","truncated":false,"url":"` + link + `"}`, 1, "", 100001},
+		{"null max_chars", `{"url":"` + link + `","max_chars":null}`, 200, page("a"), 200, `{"fetch_error":null,"text":"a","title":"T ` + marker + `","truncated":false,"url":"` + link + `"}`, 1, "", 20001},
+		{"not opened", ok, 200, `{"results":[],"statuses":[{"id":"` + marker + `","status":"error"}]}`, 200, `{"fetch_error":"page_unavailable","text":"","title":"","truncated":false,"url":"` + link + `"}`, 0, "", 0},
+		{"no text", ok, 200, page(" "), 200, `{"fetch_error":"page_unavailable","text":"","title":"","truncated":false,"url":"` + link + `"}`, 0, "", 0},
 
 		{"no input", `null`, 0, "", 400, "invalid_tool_input", 0, "", 0},
 		{"input of another type", `["` + marker + `"]`, 0, "", 400, "invalid_tool_input", 0, "", 0},
@@ -98,10 +98,10 @@ func TestTool(t *testing.T) {
 			}
 			got := resp.Error.Code
 			if w.Code == 200 {
-				if _, has := resp.Output["error"]; !has {
-					resp.Output["error"] = nil // left out on success
-				} else if resp.Output["error"] == nil {
-					t.Error("error is null, not left out")
+				if _, has := resp.Output["fetch_error"]; !has {
+					resp.Output["fetch_error"] = nil // left out on success
+				} else if resp.Output["fetch_error"] == nil {
+					t.Error("fetch_error is null, not left out")
 				}
 				b, _ := json.Marshal(resp.Output)
 				got = string(b)
