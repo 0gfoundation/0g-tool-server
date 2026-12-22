@@ -165,6 +165,7 @@ func TestErrors(t *testing.T) {
 		{"body too large", search(marker + strings.Repeat(" ", 16<<10)), unused, 400, "invalid_tool_input", ""},
 		{"no input", `{"tool":"web-search"}`, unused, 400, "invalid_tool_input", "web-search"},
 		{"null input", `{"tool":"web-search","input":null}`, unused, 400, "invalid_tool_input", "web-search"},
+		{"input in capitals", `{"tool":"web-search","Input":{"query":"` + marker + `"}}`, unused, 400, "invalid_tool_input", "web-search"},
 		{"query of another type", `{"tool":"web-search","input":{"query":["` + marker + `"]}}`, unused, 400, "invalid_tool_input", "web-search"},
 		{"blank query", search(" \n\u3000 "), unused, 400, "invalid_tool_input", "web-search"},
 		// Redaction would shorten it to a valid length.
