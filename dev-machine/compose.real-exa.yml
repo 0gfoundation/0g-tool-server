@@ -1,0 +1,7 @@
+# .env holds EXA_API_KEY. Do not run `docker compose config` or `docker inspect`
+# with this overlay: both print the key.
+services:
+  tool-server:
+    env_file:
+      - path: .env
+        required: false # so that ctl.sh down works after deploy.sh unkey

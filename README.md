@@ -15,6 +15,7 @@ plain HTTP, so it must only be reachable from inside the CVM.
 | `internal/server` | HTTP interface, errors and logging |
 | `internal/exa` | Exa client: retries, timeouts, result clean-up |
 | `internal/redact` | removes personal data and secrets from a query |
+| `dev-machine` | integration test behind the real broker, on a Mac or a TDX machine |
 
 Inside `internal/redact`:
 

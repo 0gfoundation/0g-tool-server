@@ -1,0 +1,183 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"time"
+
+	"github.com/decred/dcrd/dcrec/secp256k1/v4"
+	"github.com/decred/dcrd/dcrec/secp256k1/v4/ecdsa"
+
+	"github.com/0gfoundation/0g-pc-e2ee/client/sig"
+	"github.com/0gfoundation/0g-pc-e2ee/protocol/crypto"
+	"github.com/0gfoundation/0g-pc-e2ee/protocol/proof"
+	"github.com/0gfoundation/0g-pc-e2ee/protocol/wire"
+)
+
+func (c *client) do(ctx context.Context, method, url string, body []byte, h http.Header) (int, http.Header, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(body))
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	for k, v := range h {
+		req.Header[k] = v
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return 0, nil, nil, err
+	}
+	defer resp.Body.Close()
+	out, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	return resp.StatusCode, resp.Header, out, err
+}
+
+// session makes the broker's bearer token: a JSON token and the wallet's
+// signature over it, as the 0G SDK does.
+func session(key string) string {
+	raw, err := hex.DecodeString(key)
+	if err != nil {
+		panic("bad test key")
+	}
+	priv := secp256k1.PrivKeyFromBytes(raw)
+	address := "0x" + hex.EncodeToString(keccak(priv.PubKey().SerializeUncompressed()[1:])[12:])
+	now := time.Now()
+	token, _ := json.Marshal(map[string]any{
+		"address": address, "provider": provider, "timestamp": now.UnixMilli(),
+		"expiresAt": now.Add(time.Hour).UnixMilli(), "nonce": rand.Text(), "generation": 0, "tokenId": 255,
+	})
+	digest := keccak(append([]byte("\x19Ethereum Signed Message:\n32"), keccak(token)...))
+	compact := ecdsa.SignCompact(priv, digest, false) // V, R, S
+	signature := append(bytes.Clone(compact[1:]), compact[0])
+	return "Bearer app-sk-" + base64.StdEncoding.EncodeToString([]byte(string(token)+"|0x"+hex.EncodeToString(signature)))
+}
+
+// sealed is a request on the wire and what is needed to open its response.
+type sealed struct {
+	env  wire.Request
+	body []byte
+	priv crypto.PrivateKey
+}
+
+func (c *client) seal(to crypto.PublicKey, model, input string) (*sealed, error) {
+	priv, pub, err := crypto.GenerateRecipientKey()
+	if err != nil {
+		return nil, err
+	}
+	name, _ := json.Marshal(model)
+	req := wire.Request{"model": name, "input": json.RawMessage(input)}
+	if c.bind {
+		if req, err = wire.AttachResponseBind(wire.ProfileTool, req, priv); err != nil {
+			return nil, err
+		}
+	}
+	env, err := wire.SealRequestFor(wire.ProfileTool, to, req, nil, c.signer, pub)
+	if err != nil {
+		return nil, err
+	}
+	body, err := json.Marshal(env)
+	return &sealed{env, body, priv}, err
+}
+
+func (c *client) open(s *sealed, frame wire.Response) (wire.Response, error) {
+	if c.bind {
+		return wire.OpenBoundResponseFor(wire.ProfileTool, s.priv, frame)
+	}
+	return wire.OpenResponseFor(wire.ProfileTool, s.priv, frame)
+}
+
+// reply is the broker's answer to one sealed request.
+type reply struct {
+	status int
+	header http.Header
+	body   []byte
+}
+
+func (c *client) post(ctx context.Context, s *sealed, extra http.Header) (*reply, error) {
+	h := http.Header{"Content-Type": {"application/json"}, "Authorization": {session(listedKey)}}
+	for k, v := range extra {
+		h[k] = v
+	}
+	status, header, body, err := c.do(ctx, "POST", brokerURL+"/v1/proxy/tools/run", s.body, h)
+	return &reply{status, header, body}, err
+}
+
+func (c *client) signature(ctx context.Context, chatKey string) (proof.ChatSignature, error) {
+	var out proof.ChatSignature
+	if chatKey == "" {
+		return out, errors.New("the response has no ZG-Res-Key")
+	}
+	status, _, body, err := c.do(ctx, "GET", brokerURL+"/v1/proxy/signature/"+chatKey, nil, nil)
+	if err != nil || status != 200 {
+		return out, fmt.Errorf("get signature: status %d, %v", status, err)
+	}
+	return out, json.Unmarshal(body, &out)
+}
+
+type output struct {
+	SentQuery  string `json:"sent_query"`
+	Redactions []struct {
+		Type  string `json:"type"`
+		Count int    `json:"count"`
+	} `json:"redactions"`
+	Results []struct {
+		Title, URL, Content string
+	} `json:"results"`
+}
+
+// result is a response whose signature has been verified.
+type result struct {
+	frame  wire.Response // as received
+	opened wire.Response
+	sig    proof.ChatSignature
+	out    output
+	units  int
+}
+
+// check verifies the signature against the on-chain signer and opens the
+// response.
+func (c *client) check(ctx context.Context, s *sealed, r *reply) (*result, error) {
+	if r.status != 200 {
+		return nil, fmt.Errorf("status %d, code %q", r.status, errorCode(r.body))
+	}
+	res := &result{}
+	if err := json.Unmarshal(r.body, &res.frame); err != nil {
+		return nil, errors.New("the response is not a JSON object")
+	}
+	var err error
+	if res.sig, err = c.signature(ctx, r.header.Get("ZG-Res-Key")); err != nil {
+		return nil, err
+	}
+	if err := res.sig.VerifyE2EE(s.env, res.frame, c.signer, sig.Recover); err != nil {
+		return nil, fmt.Errorf("signature: %w", err)
+	}
+	if res.opened, err = c.open(s, res.frame); err != nil {
+		return nil, fmt.Errorf("open: %w", err)
+	}
+	var usage struct {
+		Units *int `json:"units"`
+	}
+	if json.Unmarshal(res.opened["output"], &res.out) != nil || json.Unmarshal(res.opened["usage"], &usage) != nil || usage.Units == nil {
+		return nil, errors.New("the opened response has no output or no units")
+	}
+	res.units = *usage.Units
+	if string(res.opened["model"]) != `"web-search"` {
+		return nil, errors.New("the response is from another tool")
+	}
+	return res, nil
+}
+
+func errorCode(body []byte) string {
+	var e struct {
+		Error struct{ Code string } `json:"error"`
+	}
+	_ = json.Unmarshal(body, &e)
+	return e.Error.Code
+}
