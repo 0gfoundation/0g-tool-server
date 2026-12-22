@@ -46,7 +46,9 @@ type output struct {
 	Title     string `json:"title"`
 	Text      string `json:"text"`
 	Truncated bool   `json:"truncated"`
-	Error     string `json:"error,omitempty"`
+	// Not "error": the gateway puts these fields at the top of its answer,
+	// where a client may take any "error" for a failed request.
+	FetchError string `json:"fetch_error,omitempty"`
 }
 
 // Run implements tool.Tool.
@@ -70,7 +72,7 @@ func (t *Tool) Run(ctx context.Context, raw json.RawMessage) (tool.Result, error
 	switch {
 	case errors.Is(err, exa.ErrPageUnavailable):
 		// Not a 502: the router would count it against this server.
-		return tool.Result{Output: output{URL: input.URL, Error: "page_unavailable"}}, nil
+		return tool.Result{Output: output{URL: input.URL, FetchError: "page_unavailable"}}, nil
 	case errors.Is(err, exa.ErrRefused):
 		return tool.Result{}, tool.InvalidInput(err.Error())
 	case err != nil:

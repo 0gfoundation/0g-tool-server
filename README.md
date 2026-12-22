@@ -83,9 +83,11 @@ results and 0 without.
 ```
 
 `max_chars` is 1 to 100000 and may be left out (20000). `truncated` means that
-the page has, or may have, more text. A page that cannot be opened or has no text is not an
-error: the answer is a 200 with an empty `text`, `"error": "page_unavailable"`
-and 0 units.
+the page has, or may have, more text. A page that cannot be opened or has no
+text is not an error: the answer is a 200 with an empty `text`,
+`"fetch_error": "page_unavailable"` and 0 units. On success `fetch_error` is
+left out. It is not called `error`, because the gateway puts these fields at the
+top of its answer, where a client may take any `error` for a failed request.
 
 A link is refused, never changed. It must be `http` or `https` and at most 2048
 characters. Refused are:
