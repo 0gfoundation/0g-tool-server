@@ -96,7 +96,7 @@ func TestShutdown(t *testing.T) {
 			slog.New(slog.NewJSONHandler(&log, nil)), func(a net.Addr) { addr <- a })
 	}()
 	resp, err := http.Post("http://"+(<-addr).String()+"/tools/run", "application/json",
-		strings.NewReader(`{"model":"web-search","input":{"query":"hello"}}`))
+		strings.NewReader(`{"tool":"web-search","input":{"query":"hello"}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,7 +143,7 @@ func TestSlowestTool(t *testing.T) {
 		done <- serve(ctx, "127.0.0.1:0", slog.New(slog.NewJSONHandler(io.Discard, nil)), func(a net.Addr) { addr <- a },
 			slowTool{"slow", time.Second, stop}, slowTool{"quick", time.Millisecond, func() {}})
 	}()
-	resp, err := http.Post("http://"+(<-addr).String()+"/tools/run", "application/json", strings.NewReader(`{"model":"slow","input":{}}`))
+	resp, err := http.Post("http://"+(<-addr).String()+"/tools/run", "application/json", strings.NewReader(`{"tool":"slow","input":{}}`))
 	if err != nil {
 		t.Fatal(err)
 	}

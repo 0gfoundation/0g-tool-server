@@ -66,7 +66,7 @@ func answer(status int, body string) http.HandlerFunc {
 }
 
 func search(query string) string {
-	b, _ := json.Marshal(map[string]any{"model": "web-search", "input": map[string]string{"query": query}})
+	b, _ := json.Marshal(map[string]any{"tool": "web-search", "input": map[string]string{"query": query}})
 	return string(b)
 }
 
@@ -93,7 +93,7 @@ func TestSuccess(t *testing.T) {
 	}
 
 	var got, want any
-	wantBody := `{"model":"web-search","output":{"sent_query":"` + clean + `",
+	wantBody := `{"tool":"web-search","output":{"sent_query":"` + clean + `",
 		"redactions":[{"type":"secret","count":1},{"type":"email","count":2},{"type":"phone","count":1},{"type":"private_ip","count":1}],
 		"results":[{"title":"T <1>","url":"https://example.com/?a=1&b=2","content":"about ` + marker + `","published_date":"2026-09-30"},
 		{"title":"","url":"https://example.com/2","content":""}]},"usage":{"units":1}}`
@@ -121,7 +121,7 @@ func mustJSON(v any) string {
 
 func TestNoResults(t *testing.T) {
 	res := do(t, answer(200, `{"results":[]}`), search("nothing here"))
-	want := `{"model":"web-search","output":{"sent_query":"nothing here","redactions":[],"results":[]},"usage":{"units":0}}`
+	want := `{"tool":"web-search","output":{"sent_query":"nothing here","redactions":[],"results":[]},"usage":{"units":0}}`
 	if res.status != 200 || res.body != want {
 		t.Errorf("response = %d %s\nwant       %s", res.status, res.body, want)
 	}
@@ -131,6 +131,13 @@ func TestNoResults(t *testing.T) {
 }
 
 func TestErrors(t *testing.T) {
+	// The reasons logged for a request without a usable "tool", or with "model"
+	// (one from a broker of the old version).
+	reasons := map[string]string{
+		"no tool": "no tool name", "null tool": "no tool name", "empty tool": "no tool name", "tool in capitals": "no tool name",
+		"tool of another type": "no tool name",
+		"model":                "request with model", "model and tool": "request with model", "tool and null model": "request with model",
+	}
 	unused := func(w http.ResponseWriter, _ *http.Request) { t.Error("Exa was called"); w.WriteHeader(500) }
 	echo := func(status int) http.HandlerFunc { return answer(status, marker) }
 	for _, c := range []struct {
@@ -139,17 +146,26 @@ func TestErrors(t *testing.T) {
 		status     int
 		code, tool string
 	}{
-		{"unknown tool", `{"model":"` + marker + `","input":{"query":"x"}}`, unused, 404, "unknown_tool", ""},
-		{"unknown tool, other input", `{"model":"web-fetch","input":["` + marker + `"]}`, unused, 404, "unknown_tool", ""},
-		{"no model", `{"input":{"query":"` + marker + `"}}`, unused, 404, "unknown_tool", ""},
+		{"unknown tool", `{"tool":"` + marker + `","input":{"query":"x"}}`, unused, 404, "unknown_tool", ""},
+		{"unknown tool, other input", `{"tool":"web-fetch","input":["` + marker + `"]}`, unused, 404, "unknown_tool", ""},
+		{"empty tool", `{"tool":"","input":{"query":"` + marker + `"}}`, unused, 400, "invalid_tool_input", ""},
+		{"no tool", `{"input":{"query":"` + marker + `"}}`, unused, 400, "invalid_tool_input", ""},
+		{"null tool", `{"tool":null,"input":{"query":"` + marker + `"}}`, unused, 400, "invalid_tool_input", ""},
+		{"tool in capitals", `{"Tool":"web-search","input":{"query":"` + marker + `"}}`, unused, 400, "invalid_tool_input", ""},
+		// The format before: a broker of the old version.
+		{"model", `{"model":"web-search","input":{"query":"` + marker + `"}}`, unused, 400, "invalid_tool_input", ""},
+		{"model and tool", `{"model":"web-search","tool":"web-search","input":{"query":"` + marker + `"}}`, unused, 400, "invalid_tool_input", ""},
+		{"tool and null model", `{"tool":"web-search","model":null,"input":{"query":"` + marker + `"}}`, unused, 400, "invalid_tool_input", ""},
+		{"null body", `null`, unused, 400, "invalid_tool_input", ""},
+		{"array body", `["` + marker + `"]`, unused, 400, "invalid_tool_input", ""},
 		{"not json", marker, unused, 400, "invalid_tool_input", ""},
 		{"trailing data", search(marker) + "{}", unused, 400, "invalid_tool_input", ""},
 		{"empty body", "", unused, 400, "invalid_tool_input", ""},
-		{"model of another type", `{"model":["` + marker + `"]}`, unused, 400, "invalid_tool_input", ""},
+		{"tool of another type", `{"tool":["` + marker + `"]}`, unused, 400, "invalid_tool_input", ""},
 		{"body too large", search(marker + strings.Repeat(" ", 16<<10)), unused, 400, "invalid_tool_input", ""},
-		{"no input", `{"model":"web-search"}`, unused, 400, "invalid_tool_input", "web-search"},
-		{"null input", `{"model":"web-search","input":null}`, unused, 400, "invalid_tool_input", "web-search"},
-		{"query of another type", `{"model":"web-search","input":{"query":["` + marker + `"]}}`, unused, 400, "invalid_tool_input", "web-search"},
+		{"no input", `{"tool":"web-search"}`, unused, 400, "invalid_tool_input", "web-search"},
+		{"null input", `{"tool":"web-search","input":null}`, unused, 400, "invalid_tool_input", "web-search"},
+		{"query of another type", `{"tool":"web-search","input":{"query":["` + marker + `"]}}`, unused, 400, "invalid_tool_input", "web-search"},
 		{"blank query", search(" \n\u3000 "), unused, 400, "invalid_tool_input", "web-search"},
 		// Redaction would shorten it to a valid length.
 		{"too long before redaction", search(marker + strings.Repeat(" a@b.com", 60)), unused, 400, "invalid_tool_input", "web-search"},
@@ -168,8 +184,13 @@ func TestErrors(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			res := do(t, c.exa, c.body)
 			checkError(t, res.status, res.body, res.log, c.status, c.code, c.tool)
-			if fromExa := strings.HasPrefix(c.name, "exa "); fromExa != (logged(t, res.log)["reason"] != "") {
-				t.Errorf("log = %s, want a reason: %t", res.log, fromExa)
+			reason := logged(t, res.log)["reason"]
+			if strings.HasPrefix(c.name, "exa ") {
+				if reason == "" {
+					t.Errorf("log = %s, want a reason", res.log)
+				}
+			} else if want := reasons[c.name]; reason != want {
+				t.Errorf("reason = %v, want %q", reason, want)
 			}
 		})
 	}
@@ -196,10 +217,11 @@ func checkError(t *testing.T, status int, body, log string, wantStatus int, code
 	if line["status"] != float64(wantStatus) || line["code"] != code || line["tool"] != tool || line["units"] != 0.0 {
 		t.Errorf("log = %s", log)
 	}
-	// A cause is logged for a 502, and for a 400 only when it came from Exa.
+	// A cause is logged for a 502, and for a 400 only when it came from Exa, or
+	// when the request names no tool or names it by "model".
 	reason, _ := line["reason"].(string)
-	refused := strings.HasPrefix(reason, "exa: search refused")
-	if wantStatus == 502 && (reason == "" || refused) || wantStatus != 502 && reason != "" && !refused {
+	allowed := strings.HasPrefix(reason, "exa: search refused") || reason == "no tool name" || reason == "request with model"
+	if wantStatus == 502 && (reason == "" || allowed) || wantStatus != 502 && reason != "" && !allowed {
 		t.Errorf("reason = %q", line["reason"])
 	}
 	if strings.Contains(body+log, marker) {
@@ -213,7 +235,7 @@ func TestLongestQuery(t *testing.T) {
 		t.Errorf("response = %d %s", res.status, res.body)
 	}
 	// The same as JSON escapes of 12 bytes each, the longest form there is.
-	body := `{"model":"web-search","input":{"query":"` + strings.Repeat(`\ud83d\ude00`, 400) + `"}}`
+	body := `{"tool":"web-search","input":{"query":"` + strings.Repeat(`\ud83d\ude00`, 400) + `"}}`
 	if res := do(t, answer(200, `{"results":[]}`), body); res.status != 200 {
 		t.Errorf("response = %d %s", res.status, res.body)
 	}
