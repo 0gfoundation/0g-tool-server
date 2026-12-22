@@ -230,17 +230,21 @@ poppler is 25.12.0, from Alpine 3.25; the versions are pinned in `Dockerfile`.
 ## Images
 
 Each push to `main` publishes `ghcr.io/0gfoundation/0g-tool-server/tool-server`
-for its last commit, tagged with the full commit hash, once `test` and `image`
-pass. The package is meant to be private. To pull it, a machine needs a classic
-personal access token with only the `read:packages` scope, from an account that
-can read this repository; GHCR does not accept fine-grained tokens.
+and `ghcr.io/0gfoundation/0g-tool-server/file-parser` for its last commit, each
+tagged with the full commit hash, once `test` and `image` pass. Deploy both from
+the same commit. The packages are meant to be private. To pull them, a machine
+needs a classic personal access token with only the `read:packages` scope, from
+an account that can read this repository; GHCR does not accept fine-grained
+tokens.
 
-Deploy by digest, never by tag. Take the digest from the summary of the
-`publish` job, in a run on `main` for the commit you want: a tag or a label does
-not prove where an image came from. GitHub deletes runs after about 90 days, so
-record the commit, the digest and the link to the run with the deployment. Running the job again gives the same commit
-a new digest and moves the tag, so do not clean up untagged versions while one
-may be deployed.
+Deploy by digest, never by tag. Take the digests from the summaries of the two
+`publish` jobs, `publish (tool-server)` and `publish (file-parser)`, in a run on
+`main` for the commit you want: a tag or a label does not prove where an image
+came from. If one of them failed, run it again; never pair images of different
+commits. GitHub deletes runs after about 90 days, so record the commit, the
+digests and the link to the run with the deployment. Running a job again gives
+the same commit a new digest and moves the tag, so do not clean up untagged
+versions while one may be deployed.
 
 ## Development
 
