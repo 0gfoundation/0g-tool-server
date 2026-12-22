@@ -67,8 +67,8 @@ func TestLargeRequests(t *testing.T) {
 		h.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/tools/run", body))
 		return w
 	}
-	small := `{"model":"slow","input":"x"}`
-	large := `{"model":"slow","input":"` + strings.Repeat("x", 1<<20) + `"}`
+	small := `{"tool":"slow","input":"x"}`
+	large := `{"tool":"slow","input":"` + strings.Repeat("x", 1<<20) + `"}`
 
 	done := make(chan int)
 	run := func(body io.Reader) { go func() { done <- request(body).Code }() }

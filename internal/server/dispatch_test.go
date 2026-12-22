@@ -47,16 +47,16 @@ func TestDispatch(t *testing.T) {
 	const invalid = `{"error":{"message":"The tool input is invalid.","type":"invalid_request_error","code":"invalid_tool_input"}}`
 	const none, two = `{}`, `{"email":2}`
 	for _, c := range []struct {
-		name, model, input string
-		status             int
-		body               string
-		tool, reason       string
-		units              float64
-		redactions         string
+		name, sent, input string
+		status            int
+		body              string
+		logged, reason    string
+		units             float64
+		redactions        string
 	}{
-		{"at its limit", "small", str(10), 200, `{"model":"small","output":` + str(10) + `,"usage":{"units":3}}`, "small", "", 3, none},
+		{"at its limit", "small", str(10), 200, `{"tool":"small","output":` + str(10) + `,"usage":{"units":3}}`, "small", "", 3, none},
 		{"over its limit", "small", str(11), 400, invalid, "small", "", 0, none},
-		{"another limit", "large", str(11), 200, `{"model":"large","output":` + str(11) + `,"usage":{"units":3}}`, "large", "", 3, none},
+		{"another limit", "large", str(11), 200, `{"tool":"large","output":` + str(11) + `,"usage":{"units":3}}`, "large", "", 3, none},
 		{"over every limit", "large", str(201), 400, invalid, "", "", 0, none},
 		{"known error", "known-error", "1", 418, `{"error":{"message":"M","type":"T","code":"C"}}`, "known-error", "R", 0, two},
 		{"other error", "other-error", "1", 502, failed, "other-error", "unexpected error", 0, two},
@@ -65,7 +65,7 @@ func TestDispatch(t *testing.T) {
 			var log bytes.Buffer
 			w := httptest.NewRecorder()
 			New(slog.New(slog.NewJSONHandler(&log, nil)), tools...).ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/tools/run",
-				strings.NewReader(`{"model":"`+c.model+`","input":`+c.input+`}`)))
+				strings.NewReader(`{"tool":"`+c.sent+`","input":`+c.input+`}`)))
 			if body := strings.TrimSpace(w.Body.String()); w.Code != c.status || body != c.body {
 				t.Errorf("response = %d %s\nwant       %d %s", w.Code, body, c.status, c.body)
 			}
@@ -74,7 +74,7 @@ func TestDispatch(t *testing.T) {
 			if !ok {
 				got = map[string]any{} // slog leaves out an empty group
 			}
-			if line["tool"] != c.tool || line["reason"] != c.reason || line["units"] != c.units || mustJSON(got) != c.redactions {
+			if line["tool"] != c.logged || line["reason"] != c.reason || line["units"] != c.units || mustJSON(got) != c.redactions {
 				t.Errorf("log = %s", &log)
 			}
 			if strings.Contains(log.String()+w.Body.String(), marker) {

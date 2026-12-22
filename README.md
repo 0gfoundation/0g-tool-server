@@ -16,7 +16,7 @@ plain HTTP, so it must only be reachable from inside the CVM.
 | `cmd/tool-server` | the service: configuration, start and shutdown |
 | `cmd/file-parser` | turns PDFs into text, in a container of its own without a network; tool-server calls it over a Unix socket |
 | `cmd/mockexa` | a stand-in for the Exa API, for tests only; never send it real queries |
-| `internal/server` | HTTP interface, picking the tool by `model`, errors and logging |
+| `internal/server` | HTTP interface, picking the tool by `tool`, errors and logging |
 | `internal/tool` | what a tool is, and its errors |
 | `internal/websearch` | the web search tool |
 | `internal/webfetch` | the web fetch tool; `link.go` decides which links are allowed |
@@ -44,17 +44,22 @@ Inside `internal/redact`:
 
 `GET /healthz` answers `ok`.
 
-`POST /tools/run` takes the tool as `model` and its `input`.
+`POST /tools/run` takes the name of the tool as `tool` and its `input`, and
+answers with the same `tool`. A `tool` that is missing, null, empty or not a
+string is a 400, a name that is not configured a 404. A request with `model`,
+the field that named the tool before, is refused with a 400 even if it also has
+`tool`: the broker and tool-server change together. `tool`, `input` and `model`
+must be spelled exactly so.
 
 ### Web search
 
 ```json
-{"model": "web-search", "input": {"query": "latest stable Python release"}}
+{"tool": "web-search", "input": {"query": "latest stable Python release"}}
 ```
 
 ```json
 {
-  "model": "web-search",
+  "tool": "web-search",
   "output": {
     "sent_query": "latest stable Python release",
     "redactions": [],
@@ -71,12 +76,12 @@ results and 0 without.
 ### Web fetch
 
 ```json
-{"model": "web-fetch", "input": {"url": "https://example.com/", "max_chars": 20000}}
+{"tool": "web-fetch", "input": {"url": "https://example.com/", "max_chars": 20000}}
 ```
 
 ```json
 {
-  "model": "web-fetch",
+  "tool": "web-fetch",
   "output": {"url": "https://example.com/", "title": "…", "text": "…", "truncated": false},
   "usage": {"units": 1}
 }
@@ -110,11 +115,11 @@ The last two and the user name are also found when escaped, up to 5 times over.
 `file_data` is standard base64:
 
 ```json
-{"model": "file-parse", "input": {"filename": "report.pdf", "file_data": "JVBERi0…"}}
+{"tool": "file-parse", "input": {"filename": "report.pdf", "file_data": "JVBERi0…"}}
 ```
 
 ```json
-{"model": "file-parse", "output": {"text": "…", "pages": 12, "truncated": false}, "usage": {"units": 12}}
+{"tool": "file-parse", "output": {"text": "…", "pages": 12, "truncated": false}, "usage": {"units": 12}}
 ```
 
 - A file is at most 7 MiB, its name 1 to 255 characters. The content decides
@@ -138,11 +143,11 @@ Errors are `{"error": {"message": "…", "type": "…", "code": "…"}}`:
 
 | Status | Code | Meaning |
 | --- | --- | --- |
-| 400 | `invalid_tool_input` | malformed request, query length, a refused link, a file that is too large, or a query or link Exa refuses (such as prohibited content) |
+| 400 | `invalid_tool_input` | malformed request (including one whose `tool` is missing, null, empty or not a string, or with `model`), query length, a refused link, a file that is too large, or a query or link Exa refuses (such as prohibited content) |
 | 400 | `query_empty_after_redaction` | nothing left to search for |
 | 400 | `unsupported_file_type` | neither a PDF nor UTF-8 text |
 | 400 | `file_parse_failed` | the PDF is damaged, encrypted, has no text (a scan), needs too much memory, or takes over 30 seconds |
-| 404 | `unknown_tool` | unknown `model` |
+| 404 | `unknown_tool` | unknown `tool` |
 | 429 | `tool_busy` | no turn within 5 seconds: too many files or large requests are running |
 | 502 | `tool_backend_failed` | Exa or file-parser failed or timed out |
 

@@ -1,6 +1,6 @@
 // Package server is the HTTP interface of tool-server: POST /tools/run and
 // GET /healthz. The formats are in README.md. It knows no tool by name: it
-// picks one by the "model" of the request.
+// picks one by the "tool" of the request.
 //
 // Nothing a caller or an upstream sent may reach a log line or an error
 // message: errors can pass through the router in the clear.
@@ -65,7 +65,7 @@ func (s *Server) handler() http.Handler {
 }
 
 type runResponse struct {
-	Model  string `json:"model"`
+	Tool   string `json:"tool"`
 	Output any    `json:"output"`
 	Usage  usage  `json:"usage"`
 }
@@ -162,7 +162,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request, e *entry) (resp 
 		return nil, toolErr
 	}
 	e.units = res.Units
-	return &runResponse{Model: e.tool, Output: res.Output, Usage: usage{Units: res.Units}}, nil
+	return &runResponse{Tool: e.tool, Output: res.Output, Usage: usage{Units: res.Units}}, nil
 }
 
 // discard reads what is left of a body that is refused unread. Without it the
@@ -173,27 +173,39 @@ func (s *Server) discard(r *http.Request) {
 
 // parse returns the tool and its input. The tool name is checked before the
 // input, whose format depends on it.
+//
+// The name is in "tool". A request with "model", the field that named the tool
+// before, is refused even if it has a "tool" too: the broker refuses it as
+// well, so it can only come from a broker of the old version. Keys are matched
+// exactly, unlike with a struct, where "Tool" would do.
 func (s *Server) parse(body io.Reader, e *entry) (tool.Tool, json.RawMessage, *tool.Error) {
 	raw, err := io.ReadAll(body)
 	if err != nil {
 		return nil, nil, tool.InvalidInput("")
 	}
-	var req struct {
-		Model string          `json:"model"`
-		Input json.RawMessage `json:"input"`
-	}
-	if json.Unmarshal(raw, &req) != nil {
+	var req map[string]json.RawMessage
+	if json.Unmarshal(raw, &req) != nil || req == nil {
 		return nil, nil, tool.InvalidInput("")
 	}
-	t, ok := s.tools[req.Model]
+	if _, ok := req["model"]; ok {
+		return nil, nil, tool.InvalidInput("request with model")
+	}
+	// An empty name is a malformed request too, not an unknown tool: the router
+	// pauses a provider that answers unknown_tool.
+	var name string
+	if json.Unmarshal(req["tool"], &name) != nil || name == "" {
+		return nil, nil, tool.InvalidInput("no tool name")
+	}
+	t, ok := s.tools[name]
 	if !ok {
 		return nil, nil, errUnknownTool
 	}
-	e.tool = req.Model
-	if len(req.Input) > t.MaxInput() {
+	e.tool = name
+	input := req["input"]
+	if len(input) > t.MaxInput() {
 		return nil, nil, tool.InvalidInput("")
 	}
-	return t, req.Input, nil
+	return t, input, nil
 }
 
 // panicSite returns the function that panicked. Called from a deferred

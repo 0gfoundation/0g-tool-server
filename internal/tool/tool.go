@@ -13,7 +13,7 @@ import (
 
 // Tool is one tool that the server can run.
 type Tool interface {
-	// Name is the "model" of a request.
+	// Name is the "tool" of a request and its response.
 	Name() string
 	// MaxInput is the largest "input" in bytes, as JSON.
 	MaxInput() int

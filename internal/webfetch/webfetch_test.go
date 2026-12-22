@@ -21,7 +21,7 @@ const marker = "zqxmarker7731"
 
 const link = "https://example.com/" + marker
 
-func request(input string) string { return `{"model":"web-fetch","input":` + input + `}` }
+func request(input string) string { return `{"tool":"web-fetch","input":` + input + `}` }
 
 // TestTool runs the tool in the server, against a fake Exa.
 func TestTool(t *testing.T) {
@@ -88,7 +88,7 @@ func TestTool(t *testing.T) {
 				ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/tools/run", strings.NewReader(request(c.input))))
 
 			var resp struct {
-				Model  string
+				Tool   string
 				Output map[string]any
 				Usage  struct{ Units float64 }
 				Error  struct{ Code string }
@@ -106,7 +106,7 @@ func TestTool(t *testing.T) {
 				b, _ := json.Marshal(resp.Output)
 				got = string(b)
 			}
-			if w.Code != c.status || got != c.want || resp.Usage.Units != c.units || w.Code == 200 && resp.Model != "web-fetch" {
+			if w.Code != c.status || got != c.want || resp.Usage.Units != c.units || w.Code == 200 && resp.Tool != "web-fetch" {
 				t.Errorf("response = %d %s\nwant       %d %s, %v units", w.Code, w.Body, c.status, c.want, c.units)
 			}
 			if called != (c.exaStatus != 0) {

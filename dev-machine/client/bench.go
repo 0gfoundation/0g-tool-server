@@ -66,7 +66,7 @@ func (c *client) bench(ctx context.Context, n int) error {
 		body := toolBody(q + variants[(2*round)%len(variants)])
 
 		start := time.Now()
-		status, _, reply, err := c.do(ctx, "POST", toolURL+"/tools/run", []byte(`{"model":"web-search","input":`+body+`}`), http.Header{"Content-Type": {"application/json"}})
+		status, _, reply, err := c.do(ctx, "POST", toolURL+"/tools/run", []byte(`{"tool":"web-search","input":`+body+`}`), http.Header{"Content-Type": {"application/json"}})
 		took := time.Since(start)
 		if err != nil || status != 200 {
 			return fmt.Errorf("tool-server, sample %d: status %d, code %q, %v", i+1, status, errorCode(reply), err)
