@@ -69,9 +69,12 @@ The query is 1 to 400 characters. `sent_query` is what Exa received, and
 results and 0 without. There are at most 5 results. A longer `content` is cut
 to 800 characters and a longer `title` to 1000, never inside a character. A
 result whose `url` is longer than 2048 characters, the most web-fetch takes, is
-left out rather than cut, since a cut link would lead elsewhere, and no other
-result takes its place. When all are left out, the answer has no results and 0
-units.
+left out rather than cut, since a cut link would lead elsewhere. Whitespace,
+control and format characters, such as a zero-width space, are removed from both
+ends of a `url`, and a result whose `url` is then empty is left out too; one
+with a `url` but no `title` or `content` is kept. Characters inside a `url` are
+not checked. No other result takes the place of one left out. When all are left
+out, the answer has no results and 0 units.
 
 ### Web fetch
 
