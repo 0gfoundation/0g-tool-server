@@ -267,3 +267,35 @@ func TestOtherRoutes(t *testing.T) {
 		t.Errorf("logged %s", &log)
 	}
 }
+
+// A result whose URL is too long is left out; with none left, nothing is
+// charged.
+func TestLongURLsLeftOut(t *testing.T) {
+	long := `{"url":"https://a.example/` + strings.Repeat("a", 2048) + `","title":"t","text":"x"}`
+	short := `{"url":"https://b.example/","title":"t","text":"x"}`
+	for _, c := range []struct {
+		name    string
+		results string
+		want    int
+	}{
+		{"only long", long, 0},
+		{"one of two", long + "," + short, 1},
+	} {
+		res := do(t, answer(200, `{"results":[`+c.results+`]}`), search("q"))
+		var body struct {
+			Output struct {
+				Results []struct{ URL string } `json:"results"`
+			} `json:"output"`
+			Usage struct{ Units *int } `json:"usage"`
+		}
+		if res.status != 200 || json.Unmarshal([]byte(res.body), &body) != nil || body.Output.Results == nil ||
+			len(body.Output.Results) != c.want || body.Usage.Units == nil || *body.Usage.Units != c.want {
+			t.Errorf("%s: response = %d %.200s", c.name, res.status, res.body)
+		} else if c.want == 1 && body.Output.Results[0].URL != "https://b.example/" {
+			t.Errorf("%s: url = %.40s", c.name, body.Output.Results[0].URL)
+		}
+		if u := logged(t, res.log)["units"]; u != float64(c.want) {
+			t.Errorf("%s: logged units = %v", c.name, u)
+		}
+	}
+}

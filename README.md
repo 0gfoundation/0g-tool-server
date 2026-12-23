@@ -66,7 +66,12 @@ Inside `internal/redact`:
 
 The query is 1 to 400 characters. `sent_query` is what Exa received, and
 `redactions` lists the type and count of what was removed. `units` is 1 with
-results and 0 without.
+results and 0 without. There are at most 5 results. A longer `content` is cut
+to 800 characters and a longer `title` to 1000, never inside a character. A
+result whose `url` is longer than 2048 characters, the most web-fetch takes, is
+left out rather than cut, since a cut link would lead elsewhere, and no other
+result takes its place. When all are left out, the answer has no results and 0
+units.
 
 ### Web fetch
 
