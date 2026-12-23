@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -13,6 +14,11 @@ const (
 	maxResults     = 5
 	highlightChars = 800
 	maxBody        = 1 << 20
+	// maxURLChars is as long as a link web-fetch takes. A result with a longer
+	// URL is left out, not cut: a cut URL is another link, which a client would
+	// cite or fetch. With maxTitleChars and highlightChars it bounds the size of
+	// an answer, since Exa has no limit for a title or a URL.
+	maxURLChars = 2048
 )
 
 // Result is one search result.
@@ -50,8 +56,8 @@ type response struct {
 	} `json:"results"`
 }
 
-// Search returns at most 5 results in Exa's order. query must already be
-// redacted.
+// Search returns Exa's first 5 results in order, leaving out those with a URL
+// of more than maxURLChars. query must already be redacted.
 func (c *Client) Search(ctx context.Context, query string) ([]Result, error) {
 	payload, err := json.Marshal(request{
 		Query:      query,
@@ -81,7 +87,15 @@ func (c *Client) Search(ctx context.Context, query string) ([]Result, error) {
 		if content == "" {
 			content = strings.TrimSpace(r.Text)
 		}
-		results = append(results, Result{Title: r.Title, URL: r.URL, Content: cut(content, highlightChars), PublishedDate: day(r.PublishedDate)})
+		if utf8.RuneCountInString(r.URL) > maxURLChars {
+			continue
+		}
+		results = append(results, Result{
+			Title:         cut(r.Title, maxTitleChars),
+			URL:           r.URL,
+			Content:       cut(content, highlightChars),
+			PublishedDate: day(r.PublishedDate),
+		})
 	}
 	return results, nil
 }

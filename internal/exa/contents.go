@@ -19,7 +19,8 @@ const (
 	// maxPageBody has room for 100,000 characters at 12 bytes each as JSON
 	// escapes, several times over, since Exa may send more than it was asked.
 	maxPageBody = 8 << 20
-	// maxTitleChars is ours: Exa has no limit for a title.
+	// maxTitleChars is ours, for a page and a search result: Exa has no limit
+	// for a title.
 	maxTitleChars = 1000
 )
 

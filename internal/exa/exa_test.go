@@ -251,3 +251,70 @@ func TestSearchCutsLongContent(t *testing.T) {
 		}
 	}
 }
+
+func TestSearchCutsLongTitle(t *testing.T) {
+	// The limit the README states. Characters of 3 and 4 bytes, so that a cut
+	// by bytes would split one.
+	const titleChars = 1000
+	title := strings.Repeat("字", titleChars-1) + "😀"
+	c, _ := newTest(t, func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, `{"results":[{"title":%q,"text":"x"},{"title":%q,"text":"x"}]}`, title, title+"多")
+	})
+	got, err := c.Search(context.Background(), "q")
+	if err != nil || len(got) != 2 {
+		t.Fatalf("Search = %d results, %v", len(got), err)
+	}
+	for i, r := range got {
+		if r.Title != title {
+			t.Errorf("result %d: title of %d characters, want %d", i, len([]rune(r.Title)), titleChars)
+		}
+	}
+}
+
+func TestSearchLeavesOutLongURL(t *testing.T) {
+	// The limit the README states, in characters of 4 bytes, so that counting
+	// bytes would leave out the one at the limit.
+	const urlChars = 2048
+	const prefix = "https://a.example/"
+	atLimit := prefix + strings.Repeat("😀", urlChars-len(prefix))
+	for _, c := range []struct {
+		name string
+		urls []string
+		want []string
+	}{
+		{"at the limit", []string{atLimit}, []string{atLimit}},
+		{"one more", []string{atLimit + "a"}, nil},
+		{"among others", []string{"https://b.example/", atLimit + "a", "https://c.example/"}, []string{"https://b.example/", "https://c.example/"}},
+	} {
+		client, _ := newTest(t, func(w http.ResponseWriter, _ *http.Request) {
+			var b strings.Builder
+			for i, u := range c.urls {
+				if i > 0 {
+					b.WriteString(",")
+				}
+				fmt.Fprintf(&b, `{"url":%q,"title":"t","text":"x"}`, u)
+			}
+			fmt.Fprintf(w, `{"results":[%s]}`, b.String())
+		})
+		got, err := client.Search(context.Background(), "q")
+		if err != nil || got == nil {
+			t.Errorf("%s: Search = %v, %v; want results, maybe none", c.name, got, err)
+			continue
+		}
+		var urls []string
+		for _, r := range got {
+			urls = append(urls, r.URL)
+		}
+		if !reflect.DeepEqual(urls, c.want) {
+			t.Errorf("%s: %d urls of %v characters, want %d", c.name, len(urls), runeCounts(urls), len(c.want))
+		}
+	}
+}
+
+func runeCounts(ss []string) []int {
+	n := make([]int, len(ss))
+	for i, s := range ss {
+		n[i] = len([]rune(s))
+	}
+	return n
+}
