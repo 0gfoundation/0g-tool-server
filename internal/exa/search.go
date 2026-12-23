@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -56,8 +57,12 @@ type response struct {
 	} `json:"results"`
 }
 
-// Search returns Exa's first 5 results in order, leaving out those with a URL
-// of more than maxURLChars. query must already be redacted.
+// Search returns Exa's first 5 results in order, leaving out those with no URL
+// or a URL of more than maxURLChars; later results do not take their place.
+// A URL is returned without the whitespace, control and format characters
+// around it, and one of only such characters counts as no URL. Characters
+// inside a URL are not checked, so web-fetch may still refuse it. A result
+// with a URL but no title or content is kept. query must already be redacted.
 func (c *Client) Search(ctx context.Context, query string) ([]Result, error) {
 	payload, err := json.Marshal(request{
 		Query:      query,
@@ -83,21 +88,31 @@ func (c *Client) Search(ctx context.Context, query string) ([]Result, error) {
 
 	results := make([]Result, 0, maxResults)
 	for _, r := range out.Results[:min(len(out.Results), maxResults)] {
+		// With no URL a result can be neither cited nor fetched, and it must
+		// not make a search billable. A URL that is too long is left out, not
+		// cut: see maxURLChars.
+		link := strings.TrimFunc(r.URL, blank)
+		if link == "" || utf8.RuneCountInString(link) > maxURLChars {
+			continue
+		}
 		content := strings.TrimSpace(strings.Join(r.Highlights, " "))
 		if content == "" {
 			content = strings.TrimSpace(r.Text)
 		}
-		if utf8.RuneCountInString(r.URL) > maxURLChars {
-			continue
-		}
 		results = append(results, Result{
 			Title:         cut(r.Title, maxTitleChars),
-			URL:           r.URL,
+			URL:           link,
 			Content:       cut(content, highlightChars),
 			PublishedDate: day(r.PublishedDate),
 		})
 	}
 	return results, nil
+}
+
+// blank reports whether r is whitespace or cannot be seen: a control or
+// format character, such as a zero-width space.
+func blank(r rune) bool {
+	return unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r)
 }
 
 // cut returns at most n characters of s. Exa does not always keep to

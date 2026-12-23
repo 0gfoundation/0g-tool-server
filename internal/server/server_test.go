@@ -268,9 +268,9 @@ func TestOtherRoutes(t *testing.T) {
 	}
 }
 
-// A result whose URL is too long is left out; with none left, nothing is
-// charged.
-func TestLongURLsLeftOut(t *testing.T) {
+// A result with no URL or one that is too long is left out; with none left,
+// nothing is charged.
+func TestResultsLeftOut(t *testing.T) {
 	long := `{"url":"https://a.example/` + strings.Repeat("a", 2048) + `","title":"t","text":"x"}`
 	short := `{"url":"https://b.example/","title":"t","text":"x"}`
 	for _, c := range []struct {
@@ -280,6 +280,13 @@ func TestLongURLsLeftOut(t *testing.T) {
 	}{
 		{"only long", long, 0},
 		{"one of two", long + "," + short, 1},
+		{"five without a url", `{},{"url":null},{"url":""},{"url":" "},{"title":"t","text":"x"}`, 0},
+		{"no url and one", `{},` + short, 1},
+		{"only a url", `{"url":"https://b.example/"}`, 1},
+		{"invisible url", `{"url":"\u200b"}`, 0},
+		// Exa gave 6: the sixth does not take the place of the five left out.
+		{"no refill", `{},{},{},{},{},` + short, 0},
+		{"spaces around", `{"url":" https://b.example/ "}`, 1},
 	} {
 		res := do(t, answer(200, `{"results":[`+c.results+`]}`), search("q"))
 		var body struct {

@@ -2,6 +2,7 @@ package exa
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -239,7 +240,7 @@ func TestErrors(t *testing.T) {
 func TestSearchCutsLongContent(t *testing.T) {
 	long := strings.Repeat("字", highlightChars)
 	c, _ := newTest(t, func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprintf(w, `{"results":[{"highlights":[%q]},{"highlights":[%q]},{"text":%q}]}`, long, long+"多", long+"多")
+		fmt.Fprintf(w, `{"results":[{"url":"https://a.example/","highlights":[%q]},{"url":"https://b.example/","highlights":[%q]},{"url":"https://c.example/","text":%q}]}`, long, long+"多", long+"多")
 	})
 	got, err := c.Search(context.Background(), "q")
 	if err != nil || len(got) != 3 {
@@ -258,7 +259,7 @@ func TestSearchCutsLongTitle(t *testing.T) {
 	const titleChars = 1000
 	title := strings.Repeat("字", titleChars-1) + "😀"
 	c, _ := newTest(t, func(w http.ResponseWriter, _ *http.Request) {
-		fmt.Fprintf(w, `{"results":[{"title":%q,"text":"x"},{"title":%q,"text":"x"}]}`, title, title+"多")
+		fmt.Fprintf(w, `{"results":[{"url":"https://a.example/","title":%q,"text":"x"},{"url":"https://b.example/","title":%q,"text":"x"}]}`, title, title+"多")
 	})
 	got, err := c.Search(context.Background(), "q")
 	if err != nil || len(got) != 2 {
@@ -284,6 +285,7 @@ func TestSearchLeavesOutLongURL(t *testing.T) {
 	}{
 		{"at the limit", []string{atLimit}, []string{atLimit}},
 		{"one more", []string{atLimit + "a"}, nil},
+		{"spaces around do not count", []string{" " + atLimit + "\u200b"}, []string{atLimit}},
 		{"among others", []string{"https://b.example/", atLimit + "a", "https://c.example/"}, []string{"https://b.example/", "https://c.example/"}},
 	} {
 		client, _ := newTest(t, func(w http.ResponseWriter, _ *http.Request) {
@@ -307,6 +309,71 @@ func TestSearchLeavesOutLongURL(t *testing.T) {
 		}
 		if !reflect.DeepEqual(urls, c.want) {
 			t.Errorf("%s: %d urls of %v characters, want %d", c.name, len(urls), runeCounts(urls), len(c.want))
+		}
+	}
+}
+
+func TestSearchLeavesOutNoURL(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		results string
+		want    []string
+	}{
+		{"empty object", `{}`, nil},
+		{"null url", `{"url":null,"title":"t","text":"x"}`, nil},
+		{"empty url", `{"url":"","title":"t","text":"x"}`, nil},
+		{"only spaces", `{"url":" \t\n","title":"t","text":"x"}`, nil},
+		{"no url but a title", `{"title":"t","highlights":["h"]}`, nil},
+		{"unicode spaces", `{"url":"\u00a0\u3000","title":"t","text":"x"}`, nil},
+		{"invisible", `{"url":"\u200b\ufeff\u0000\u007f","title":"t","text":"x"}`, nil},
+		{"spaces around", `{"url":" \u200bhttps://a.example/\t\n"}`, []string{"https://a.example/"}},
+		{"all five empty", `{},{},{"url":""},{"url":null},{"url":" "}`, nil},
+		{"only a url", `{"url":"https://a.example/"}`, []string{"https://a.example/"}},
+		{"among others", `{"url":"https://a.example/"},{},{"url":"https://b.example/"}`, []string{"https://a.example/", "https://b.example/"}},
+		// The sixth is not asked for: it does not take the place of the empty one.
+		{"no refill", `{},{"url":"https://a.example/"},{"url":"https://b.example/"},{"url":"https://c.example/"},{"url":"https://d.example/"},{"url":"https://e.example/"}`,
+			[]string{"https://a.example/", "https://b.example/", "https://c.example/", "https://d.example/"}},
+	} {
+		client, _ := newTest(t, func(w http.ResponseWriter, _ *http.Request) {
+			fmt.Fprintf(w, `{"results":[%s]}`, c.results)
+		})
+		got, err := client.Search(context.Background(), "q")
+		if err != nil || got == nil {
+			t.Errorf("%s: Search = %v, %v; want results, maybe none", c.name, got, err)
+			continue
+		}
+		var urls []string
+		for _, r := range got {
+			urls = append(urls, r.URL)
+		}
+		if !reflect.DeepEqual(urls, c.want) {
+			t.Errorf("%s: urls = %q, want %q", c.name, urls, c.want)
+		}
+	}
+}
+
+// TestSearchTrimsEveryKind tries one character of each kind blank covers, at
+// either end, so that a list of only some of them would not pass.
+func TestSearchTrimsEveryKind(t *testing.T) {
+	const link = "https://a.example/"
+	for _, r := range []rune{
+		' ', '\u00a0', '\u3000', '\u2028', '\u0085', // whitespace
+		'\u0000', '\u001f', '\u007f', '\u0080', '\u009f', // control
+		'\u00ad', '\u200b', '\u200e', '\u2060', '\u202e', '\ufeff', // format
+	} {
+		for _, u := range []string{string(r), string(r) + link, link + string(r)} {
+			client, _ := newTest(t, func(w http.ResponseWriter, _ *http.Request) {
+				b, _ := json.Marshal(map[string]any{"results": []map[string]string{{"url": u}}})
+				w.Write(b)
+			})
+			got, err := client.Search(context.Background(), "q")
+			want := 1
+			if u == string(r) {
+				want = 0
+			}
+			if err != nil || len(got) != want || want == 1 && got[0].URL != link {
+				t.Errorf("%U in %q: Search = %q, %v", r, u, got, err)
+			}
 		}
 	}
 }
