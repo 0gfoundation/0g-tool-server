@@ -44,7 +44,7 @@ func newParser(t *testing.T, limit time.Duration) *Parser {
 func popplers() (found []string) {
 	files, _ := filepath.Glob("/proc/[0-9]*/cmdline")
 	for _, f := range files {
-		if b, _ := os.ReadFile(f); bytes.Contains(b, []byte("pdftotext")) || bytes.Contains(b, []byte("pdfinfo")) {
+		if b, _ := os.ReadFile(f); bytes.Contains(b, []byte("pdftotext")) || bytes.Contains(b, []byte("pdfinfo")) || bytes.Contains(b, []byte("pdftoppm")) || bytes.Contains(b, []byte("pdfimages")) {
 			found = append(found, string(b))
 		}
 	}
@@ -227,8 +227,10 @@ func TestImitatedPageCount(t *testing.T) {
 		{Subtype: strings.Repeat("\nPage ", 5000) + "\nPages: 1"},
 	} {
 		d.Pages = []string{"x", "y", "z"}
-		if res, err := parse(p, d.Bytes()); err != ErrUnreadable {
-			t.Errorf("%.40q: %d pages, %v", d.Title+d.Subtype, res.Pages, err)
+		for _, limit := range []int{-1, 0, 10} {
+			if res, _, err := parseScans(p, d.Bytes(), limit); err != ErrUnreadable {
+				t.Errorf("%.40q, %d: %d pages, %v", d.Title+d.Subtype, limit, res.Pages, err)
+			}
 		}
 	}
 }

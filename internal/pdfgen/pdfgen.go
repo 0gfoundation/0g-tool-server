@@ -9,6 +9,7 @@ import (
 	"crypto/rc4"
 	"encoding/binary"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf16"
 )
@@ -22,6 +23,22 @@ type Doc struct {
 	Pages []string
 	// Drawing, if set, is the content of every page instead of Pages.
 	Drawing []byte
+	// Scanned are the pages, counted from 1, that also hold a picture. It is in
+	// ten strips if Strips is set.
+	Scanned []int
+	Strips  bool
+	// Broken are the pages that hold a large picture that cannot be decoded.
+	Broken []int
+	// Lost are the pages that hold one of 3 by 3 inches.
+	Lost []int
+	// White are the pages that hold a large picture that is all white.
+	White []int
+	// Many is how many more pictures, of no size to speak of, each page holds.
+	Many int
+	// Lined are the pages that also hold a thick line, which is no picture.
+	Lined []int
+	// MediaBox is the size of the pages; A4 if empty.
+	MediaBox string
 	// ToUnicode, if set, is what the letter B stands for, in UTF-16 as hex.
 	ToUnicode string
 	// Title goes into the document information, as given.
@@ -54,6 +71,13 @@ func Bomb(pages int) []byte {
 	return Doc{Pages: make([]string, pages), Drawing: []byte("BT /F1 1 Tf 1 TL 10 820 Td\n" + strings.Repeat(line, 800) + "ET")}.Bytes()
 }
 
+// Plan is a large sheet with 640,000 characters. poppler leaves out most of
+// those that are less than 3 points wide, so it needs the room.
+func Plan() []byte {
+	line := "(" + strings.Repeat("A", 800) + ") Tj T*\n"
+	return Doc{Pages: []string{""}, MediaBox: "0 0 2800 4200", Drawing: []byte("BT /F1 5 Tf 5 TL 10 4100 Td\n" + strings.Repeat(line, 800) + "ET")}.Bytes()
+}
+
 // Slow is a small file of one page that takes long to read: each million of
 // lines, drawn on top of each other, costs seconds.
 func Slow(lines int) []byte {
@@ -63,8 +87,11 @@ func Slow(lines int) []byte {
 
 // Scan is a file whose only page is a picture.
 func Scan() []byte {
-	return Doc{Pages: []string{""}, Drawing: []byte("q 500 0 0 500 50 50 cm\nBI /W 2 /H 2 /BPC 8 /CS /G ID \x00\xff\xff\x00 EI Q")}.Bytes()
+	return Doc{Pages: []string{""}, Drawing: []byte(picture)}.Bytes()
 }
+
+// picture draws a checkerboard of four squares.
+const picture = "q 500 0 0 500 50 50 cm\nBI /W 2 /H 2 /BPC 8 /CS /G ID \x00\xff\xff\x00 EI Q"
 
 // Bytes returns the file.
 func (d Doc) Bytes() []byte {
@@ -76,6 +103,10 @@ func (d Doc) Bytes() []byte {
 		w.setKey(d.UserPassword, d.Permissions)
 	}
 	w.buf.WriteString("%PDF-1.4\n")
+	box := d.MediaBox
+	if box == "" {
+		box = "0 0 595 842"
+	}
 	w.object(1, "<< /Type /Catalog /Pages 2 0 R >>")
 	var kids strings.Builder
 	for i := range d.Pages {
@@ -98,10 +129,32 @@ func (d Doc) Bytes() []byte {
 	w.object(7, info+" >>")
 	for i, text := range d.Pages {
 		page, content := first+2*i, first+2*i+1
-		w.object(page, fmt.Sprintf("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents %d 0 R >>", content))
+		w.object(page, fmt.Sprintf("<< /Type /Page /Parent 2 0 R /MediaBox [%s] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents %d 0 R >>", box, content))
 		drawing := d.Drawing
 		if drawing == nil {
 			drawing = draw(text)
+		}
+		if slices.Contains(d.Scanned, i+1) {
+			pic := picture
+			if d.Strips {
+				pic = strings.Repeat("1 0 0 1 0 50 cm\n"+strings.Replace(picture, "500 0 0 500 50 50", "500 0 0 50 50 50", 1)+"\n", 10)
+			}
+			drawing = append([]byte("q "+pic+" Q\n"), drawing...)
+		}
+		if slices.Contains(d.Broken, i+1) {
+			drawing = append([]byte("q 500 0 0 500 50 50 cm\nBI /W 100 /H 100 /BPC 8 /CS /G /F /DCT ID junkjunkjunk EI Q\n"), drawing...)
+		}
+		if slices.Contains(d.Lost, i+1) {
+			drawing = append([]byte("q 216 0 0 216 50 50 cm\nBI /W 100 /H 100 /BPC 8 /CS /G /F /DCT ID junkjunkjunk EI Q\n"), drawing...)
+		}
+		if slices.Contains(d.White, i+1) {
+			drawing = append([]byte("q 500 0 0 500 50 50 cm\nBI /W 1 /H 1 /BPC 8 /CS /G ID \xff EI Q\n"), drawing...)
+		}
+		if d.Many > 0 {
+			drawing = append([]byte(strings.Repeat("q 1 0 0 1 0 0 cm\nBI /W 1 /H 1 /BPC 8 /CS /G ID \x00 EI Q\n", d.Many)), drawing...)
+		}
+		if slices.Contains(d.Lined, i+1) {
+			drawing = append([]byte("50 400 400 20 re f\n"), drawing...)
 		}
 		w.stream(content, drawing)
 	}

@@ -2,7 +2,10 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -10,12 +13,15 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/0gfoundation/0g-tool-server/internal/fileparse"
 	"github.com/0gfoundation/0g-tool-server/internal/pdfgen"
 	"github.com/0gfoundation/0g-tool-server/internal/pdftext"
+	"github.com/0gfoundation/0g-tool-server/internal/tool"
 )
 
 const marker = "zqxmarker7731"
@@ -74,6 +80,173 @@ func TestParse(t *testing.T) {
 				t.Errorf("log = %s", &log)
 			}
 		})
+	}
+}
+
+// TestScans checks what the header asks for and that "checked" is always there
+// then: tool-server takes an answer without it for that of an older version.
+func TestScans(t *testing.T) {
+	parser, err := pdftext.New(1, 10*time.Second)
+	if err != nil {
+		if os.Getenv("REQUIRE_POPPLER") != "" {
+			t.Fatal(err)
+		}
+		t.Skip(err)
+	}
+	h := newHandler(parser, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	twelve := pdfgen.Doc{Pages: make([]string, 12)}
+	for i := range twelve.Pages {
+		twelve.Scanned = append(twelve.Scanned, i+1)
+	}
+	for _, c := range []struct {
+		file   []byte
+		header string
+		status int
+		scans  int // -1: not in the answer
+		drawn  int
+	}{
+		{pdfgen.Text("x"), "", 200, -1, 0},
+		{pdfgen.Text("x"), "10", 200, 0, 0},
+		{twelve.Bytes(), "", 422, -1, 0},
+		{twelve.Bytes(), "-1", 422, -1, 0},
+		{twelve.Bytes(), "0", 200, 12, 0},
+		{twelve.Bytes(), "3", 200, 12, 3},
+		{twelve.Bytes(), "99", 200, 12, 10},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/parse", bytes.NewReader(c.file))
+		if c.header != "" {
+			req.Header.Set("Max-Scans", c.header)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		var got struct{ Scans []pdftext.Scan }
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatal(err)
+		}
+		scans, drawn := len(got.Scans), 0
+		if got.Scans == nil {
+			scans = -1
+		}
+		for _, s := range got.Scans {
+			if s.JPEG != nil {
+				drawn++
+			}
+		}
+		if rec.Code != c.status || scans != c.scans || drawn != c.drawn {
+			t.Errorf("Max-Scans %q: %d, %d scans, %d drawn; want %+v", c.header, rec.Code, scans, drawn, c)
+		}
+	}
+}
+
+// TestWithToolServer runs both sides of the socket together: they must agree on
+// which page is which, and on what is charged for.
+func TestWithToolServer(t *testing.T) {
+	parser, err := pdftext.New(1, 20*time.Second)
+	if err != nil {
+		if os.Getenv("REQUIRE_POPPLER") != "" {
+			t.Fatal(err)
+		}
+		t.Skip(err)
+	}
+	dir, err := os.MkdirTemp("/tmp", "fp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	ln, err := listen(filepath.Join(dir, "s"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: newHandler(parser, slog.New(slog.NewJSONHandler(io.Discard, nil)))}
+	go srv.Serve(ln)
+	defer srv.Close()
+	tl, err := fileparse.New(filepath.Join(dir, "s"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	numbers := func(from, to int) (n []int) {
+		for i := from; i <= to; i++ {
+			n = append(n, i)
+		}
+		return n
+	}
+	// 30 pages with 9 KB of letters without a meaning, but 15 and 17 have none.
+	garbled := pdfgen.Doc{Pages: make([]string, 30), Scanned: numbers(1, 30), ToUnicode: "E000"}
+	for i := range garbled.Pages {
+		if i != 14 && i != 16 {
+			garbled.Pages[i] = strings.TrimSuffix(strings.Repeat(strings.Repeat("B", 60)+"\n", 50), "\n")
+		}
+	}
+	// The same without pictures looks blank, because the font is not there. The
+	// scan behind is not reached.
+	unseen := garbled
+	unseen.Scanned, unseen.Pages = []int{30}, slices.Repeat(garbled.Pages[:1], 30)
+	numbered := pdfgen.Doc{Pages: make([]string, 40), Scanned: numbers(1, 40)}
+	for i := range numbered.Pages {
+		numbered.Pages[i] = fmt.Sprintf("Page %d of 40", i+1)
+	}
+	many := pdfgen.Doc{Pages: slices.Repeat([]string{"Page"}, 150), Many: 100, Scanned: numbers(1, 150)}
+	text := strings.TrimSuffix(strings.Repeat(strings.Repeat("a", 60)+"\n", 50), "\n")
+	long := pdfgen.Doc{Pages: slices.Repeat([]string{text}, 80), Scanned: numbers(1, 80)}
+	// Its first page is not there: the others move up, and nothing is drawn.
+	lacking := bytes.Replace(pdfgen.Doc{Pages: []string{"x", text, text, ""}, Scanned: []int{4}}.Bytes(), []byte("/Kids [8 0 R"), []byte("/Kids [90 0 R"), 1)
+	// Nothing can be read: letters without a meaning on a broken picture.
+	hopeless := pdfgen.Doc{Pages: []string{strings.Repeat("B", 30)}, Broken: []int{1}, ToUnicode: "E000"}
+	in, _ := json.Marshal(map[string]any{"filename": "x.pdf", "file_data": hopeless.Bytes(), "ocr_pages": 10})
+	var refused *tool.Error
+	if _, err := tl.Run(context.Background(), in); !errors.As(err, &refused) || refused.Code != "file_parse_failed" || refused.Reason != "file-parser: no_text" {
+		t.Errorf("nothing to read: %v", err)
+	}
+	for _, c := range []struct {
+		name                       string
+		file                       []byte
+		images, limit, text, units int
+		truncated                  bool
+	}{
+		{"letters without a meaning", garbled.Bytes(), 10, 15, 0, 0, true},
+		{"letters without a meaning or a picture", unseen.Bytes(), 0, 0, 23, 23, true},
+		{"scans with page numbers", numbered.Bytes(), 10, 30, 0, 0, false},
+		{"more pictures than can be listed", many.Bytes(), 10, 140, 0, 0, false},
+		{"more text than is returned", long.Bytes(), 0, 0, 66, 66, true},
+		{"one page with more text than is kept", pdfgen.Plan(), 0, 0, 1, 1, true},
+		{"page that is missing", lacking, 0, 0, 2, 2, true},
+	} {
+		in, _ := json.Marshal(map[string]any{"filename": "x.pdf", "file_data": c.file, "ocr_pages": 10})
+		res, err := tl.Run(context.Background(), in)
+		if err != nil {
+			t.Errorf("%s: %v", c.name, err)
+			continue
+		}
+		b, _ := json.Marshal(res.Output)
+		var out struct {
+			Truncated bool
+			Parts     []struct {
+				Page          int
+				Text, Missing string
+				Image         []byte
+			}
+		}
+		if err := json.Unmarshal(b, &out); err != nil {
+			t.Fatal(err)
+		}
+		images, limit, text := 0, 0, 0
+		for i, p := range out.Parts {
+			switch {
+			case p.Page != i+1:
+				t.Fatalf("%s: part %d is page %d", c.name, i+1, p.Page)
+			case p.Image != nil:
+				images++
+			case p.Missing == "limit":
+				limit++
+			case p.Missing == "":
+				text++
+			}
+		}
+		if images != c.images || limit != c.limit || text != c.text || res.Units != c.units || out.Truncated != c.truncated {
+			t.Errorf("%s: %d images, %d over the limit, %d text, units %d, truncated %t; want %d, %d, %d, %d, %t", c.name,
+				images, limit, text, res.Units, out.Truncated, c.images, c.limit, c.text, c.units, c.truncated)
+		}
 	}
 }
 

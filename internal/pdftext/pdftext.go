@@ -1,5 +1,6 @@
-// Package pdftext reads the text of PDF files with poppler's pdftotext. The
-// files are untrusted: every run is limited in time, memory and output.
+// Package pdftext reads the text of PDF files with poppler's pdftotext, and
+// draws the pages that have none with pdftoppm. The files are untrusted: every
+// run is limited in time, memory and output.
 //
 // Nothing that poppler prints about a file is kept: it can quote the file.
 package pdftext
@@ -22,7 +23,7 @@ const (
 	// MaxPages is how many pages of a file are read.
 	MaxPages = 200
 	// maxText is how much text is kept of a file, in bytes. A small file can
-	// expand to gigabytes. The caller returns less than half of this.
+	// expand to gigabytes. The caller returns less than half of this (MaxShown).
 	maxText = 512 << 10
 	// maxMemory is the address space of one poppler process, in KiB. Without it
 	// a file could exhaust the container and take the others down with it.
@@ -65,7 +66,7 @@ type Parser struct {
 func New(slots int, limit time.Duration) (*Parser, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	for _, name := range []string{"pdftotext", "pdfinfo"} {
+	for _, name := range []string{"pdftotext", "pdfinfo", "pdftoppm", "pdfimages"} {
 		if err := run(ctx, io.Discard, name, "-v"); err != nil {
 			return nil, fmt.Errorf("%s does not run: %w", name, err)
 		}
@@ -77,29 +78,37 @@ func New(slots int, limit time.Duration) (*Parser, error) {
 // wait. It calls open only when it is the file's turn, so that waiting files
 // take no memory, and passes the time by which the file must have been read.
 func (p *Parser) Parse(ctx context.Context, wait time.Duration, open func(deadline time.Time) io.Reader) (Result, error) {
+	res, _, err := p.ParseScans(ctx, wait, -1, open)
+	return res, err
+}
+
+// ParseScans is Parse for a caller that can read pictures: it also returns the
+// pages without readable text, up to limit of them drawn. A file that has only
+// such pages is then no failure. With a limit below 0 it is the same as Parse.
+func (p *Parser) ParseScans(ctx context.Context, wait time.Duration, limit int, open func(deadline time.Time) io.Reader) (Result, Scans, error) {
 	if err := p.acquire(ctx, wait); err != nil {
-		return Result{}, err
+		return Result{}, Scans{}, err
 	}
 	defer func() { <-p.slots }()
 
 	deadline := time.Now().Add(p.limit)
 	path, err := save(open(deadline))
 	if err != nil {
-		return Result{}, err
+		return Result{}, Scans{}, err
 	}
 	defer os.Remove(path)
 
 	limited, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
-	res, err := read(limited, path)
+	res, pics, err := read(limited, path, limit)
 	if err != nil && limited.Err() != nil {
 		// Whatever the error says, the process was killed.
 		if ctx.Err() != nil {
-			return Result{}, ctx.Err() // the caller has left
+			return Result{}, Scans{}, ctx.Err() // the caller has left
 		}
-		return Result{}, ErrTimeout
+		return Result{}, Scans{}, ErrTimeout
 	}
-	return res, err
+	return res, pics, err
 }
 
 // acquire takes a slot. A free one is taken even if wait is 0.
@@ -138,25 +147,26 @@ func save(r io.Reader) (path string, err error) {
 	return f.Name(), nil
 }
 
-func read(ctx context.Context, path string) (Result, error) {
+func read(ctx context.Context, path string, limit int) (Result, Scans, error) {
 	broken, cut, err := text(ctx, path)
 	if err != nil {
-		return Result{}, err
+		return Result{}, Scans{}, err
 	}
-	if strings.TrimSpace(broken) == "" {
-		return Result{}, ErrNoText
+	empty := strings.TrimSpace(broken) == ""
+	if empty && limit < 0 {
+		return Result{}, Scans{}, ErrNoText
 	}
 	plain, _, err := text(ctx, path, "-nopgbrk")
 	if err != nil {
-		return Result{}, err
+		return Result{}, Scans{}, err
 	}
 	info := &pageLines{}
 	if err := run(ctx, info, "pdfinfo", path); err != nil {
-		return Result{}, err
+		return Result{}, Scans{}, err
 	}
 	pages, err := pageCount(info.lines)
 	if err != nil {
-		return Result{}, err
+		return Result{}, Scans{}, err
 	}
 
 	res := Result{Pages: pages, Cut: cut}
@@ -164,12 +174,38 @@ func read(ctx context.Context, path string) (Result, error) {
 	res.Text, read = markPages(broken, plain)
 	if read > pages {
 		// It would be charged for too few. No file is known that gets here.
-		return Result{}, ErrUnreadable
+		return Result{}, Scans{}, ErrUnreadable
 	}
 	if read < min(pages, MaxPages) {
 		res.Cut = true // poppler skips a page that it cannot find
 	}
-	return res, nil
+	pics := Scans{Checked: read, List: []Scan{}}
+	// If a page was skipped, the others have moved up, and it is not known
+	// which page a text belongs to. That cannot be told from pages that are
+	// missing because the text was cut; those are far behind what is returned.
+	if limit >= 0 && (cut || !res.Cut) {
+		pics = scans(ctx, path, res.Text, limit)
+	}
+	if limit >= 0 && nothing(res.Text, pics) {
+		return Result{}, Scans{}, ErrNoText
+	}
+	return res, pics, nil
+}
+
+// nothing reports whether the pages that were looked at have neither text with a
+// meaning, nor a scan that can be read, now or by asking for more of them.
+func nothing(text string, scans Scans) bool {
+	pages := strings.Split(text, "\f")
+	pages = pages[:min(scans.Checked, len(pages))]
+	for _, s := range scans.List {
+		if s.Missing == "" || s.Missing == OverLimit {
+			return false
+		}
+		if s.Garbled {
+			pages[s.Page-1] = ""
+		}
+	}
+	return strings.TrimSpace(strings.Join(pages, "")) == ""
 }
 
 // text returns the start of the file's text, and whether there is more.
