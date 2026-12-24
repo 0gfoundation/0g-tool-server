@@ -102,15 +102,20 @@ func newHandler(parser *pdftext.Parser, log *slog.Logger) http.Handler {
 	})
 	mux.HandleFunc("POST /parse", func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		res, status, reason := parse(parser, w, r)
-		var body any = map[string]any{"text": res.Text, "pages": res.Pages, "cut": res.Cut}
+		res, scans, status, reason := parse(parser, w, r)
+		answer := map[string]any{"text": res.Text, "pages": res.Pages, "cut": res.Cut}
+		if scanLimit(r) >= 0 {
+			answer["checked"] = scans.Checked
+			answer["scans"] = scans.List
+		}
+		var body any = answer
 		if reason != "" {
 			body = map[string]string{"error": reason}
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(status)
 		_ = json.NewEncoder(w).Encode(body) // the caller is gone; nothing to do
-		log.Info("parse", "status", status, "reason", reason, "pages", res.Pages,
+		log.Info("parse", "status", status, "reason", reason, "pages", res.Pages, "scans", len(scans.List),
 			"duration_ms", time.Since(start).Milliseconds())
 	})
 	return mux
@@ -119,31 +124,41 @@ func newHandler(parser *pdftext.Parser, log *slog.Logger) http.Handler {
 // parse returns the text of the request's file, or a status and a reason. The
 // reason is fixed text; other errors are not passed on, because they can name a
 // temporary file.
-func parse(parser *pdftext.Parser, w http.ResponseWriter, r *http.Request) (pdftext.Result, int, string) {
+func parse(parser *pdftext.Parser, w http.ResponseWriter, r *http.Request) (pdftext.Result, pdftext.Scans, int, string) {
 	if r.ContentLength > maxFile {
 		discard(w, r)
-		return pdftext.Result{}, http.StatusRequestEntityTooLarge, "too_large"
+		return pdftext.Result{}, pdftext.Scans{}, http.StatusRequestEntityTooLarge, "too_large"
 	}
-	res, err := parser.Parse(r.Context(), waitFor(r), func(deadline time.Time) io.Reader {
+	res, scans, err := parser.ParseScans(r.Context(), waitFor(r), scanLimit(r), func(deadline time.Time) io.Reader {
 		_ = http.NewResponseController(w).SetReadDeadline(deadline) // only a test's writer cannot
 		return http.MaxBytesReader(w, r.Body, maxFile)
 	})
 	var tooLarge *http.MaxBytesError
 	switch {
 	case err == nil:
-		return res, http.StatusOK, ""
+		return res, scans, http.StatusOK, ""
 	case errors.Is(err, pdftext.ErrUnreadable), errors.Is(err, pdftext.ErrCrashed),
 		errors.Is(err, pdftext.ErrNoText), errors.Is(err, pdftext.ErrTimeout):
-		return res, http.StatusUnprocessableEntity, err.Error()
+		return res, scans, http.StatusUnprocessableEntity, err.Error()
 	case errors.Is(err, pdftext.ErrBusy):
 		discard(w, r)
-		return res, http.StatusServiceUnavailable, "busy"
+		return res, scans, http.StatusServiceUnavailable, "busy"
 	case r.Context().Err() != nil:
-		return res, http.StatusInternalServerError, "caller_left" // only for the log
+		return res, scans, http.StatusInternalServerError, "caller_left" // only for the log
 	case errors.As(err, &tooLarge):
-		return res, http.StatusRequestEntityTooLarge, "too_large"
+		return res, scans, http.StatusRequestEntityTooLarge, "too_large"
 	}
-	return res, http.StatusInternalServerError, "internal"
+	return res, scans, http.StatusInternalServerError, "internal"
+}
+
+// scanLimit is how many pages without text the caller wants as pictures. It is
+// below 0 if the caller does not want to know about such pages at all.
+func scanLimit(r *http.Request) int {
+	n, err := strconv.Atoi(r.Header.Get("Max-Scans"))
+	if err != nil || n < 0 {
+		return -1
+	}
+	return min(n, pdftext.MaxScans)
 }
 
 // waitFor is how long the request may wait for its turn. tool-server asks for

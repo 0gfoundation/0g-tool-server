@@ -1,5 +1,6 @@
 // Package fileparse is the file-parse tool: it turns a PDF or a text file into
-// text. PDFs are untrusted and go to file-parser, a separate container without
+// text, and its scanned pages into pictures for a caller that can read them. PDFs
+// are untrusted and go to file-parser, a separate container without
 // a network, over a Unix socket; text is handled here.
 package fileparse
 
@@ -34,13 +35,19 @@ const (
 	maxText = 200_000
 	// maxPages is how many pages file-parser reads, and the most units.
 	maxPages = 200
+	// maxScans is the most pages returned as pictures.
+	maxScans = 10
+	// maxImage and maxImages bound the pictures, one and all together, in bytes.
+	maxImage  = 1 << 20
+	maxImages = 7 << 19
 
 	// maxDuration covers 5 seconds of waiting for a turn, here or in
 	// file-parser, 30 of parsing there, and 2 for the transfer.
 	maxWait     = 5 * time.Second
 	maxDuration = maxWait + 32*time.Second
-	// maxReply is far above what file-parser sends.
-	maxReply = 8 << 20
+	// maxReply is far above what file-parser sends: 3.5 MiB of pictures in
+	// base64, and 512 KiB of text that JSON can make six times as long.
+	maxReply = 16 << 20
 )
 
 // Tool is the file-parse tool.
@@ -85,17 +92,20 @@ type output struct {
 
 // Run implements tool.Tool.
 func (t *Tool) Run(ctx context.Context, input json.RawMessage) (tool.Result, error) {
-	file, ok := decode(input)
+	file, scans, ok := decode(input)
 	switch {
 	case !ok:
 		return tool.Result{}, tool.InvalidInput("")
 	// The content decides, not the name.
 	case bytes.HasPrefix(file, []byte("%PDF")):
-		parsed, err := t.parsePDF(ctx, file)
+		parsed, err := t.parsePDF(ctx, file, scans)
 		if err != nil {
 			return tool.Result{}, err
 		}
-		out, units := fromPDF(parsed)
+		if scans >= 0 && parsed.Checked != nil { // nil: an older file-parser
+			return inParts(parsed, scans)
+		}
+		out, units := fromPDF(parsed.parsed)
 		return tool.Result{Output: out, Units: units}, nil
 	case utf8.Valid(file) && bytes.IndexByte(file, 0) < 0:
 		text := cut(string(file))
@@ -109,20 +119,28 @@ func (t *Tool) Run(ctx context.Context, input json.RawMessage) (tool.Result, err
 	}
 }
 
-// decode returns the file. The name is only checked.
-func decode(raw json.RawMessage) ([]byte, bool) {
+// decode returns the file, and how many pages the caller can read as pictures:
+// below 0 if it does not say. The name is only checked.
+func decode(raw json.RawMessage) (file []byte, scans int, ok bool) {
 	var input struct {
 		Filename string `json:"filename"`
 		FileData string `json:"file_data"`
+		OCRPages *int   `json:"ocr_pages"`
 	}
 	if len(raw) == 0 || json.Unmarshal(raw, &input) != nil {
-		return nil, false
+		return nil, 0, false
+	}
+	scans = -1
+	if input.OCRPages != nil {
+		if scans = *input.OCRPages; scans < 0 || scans > maxScans {
+			return nil, 0, false
+		}
 	}
 	if n := utf8.RuneCountInString(input.Filename); n < 1 || n > maxFilenameChars {
-		return nil, false
+		return nil, 0, false
 	}
 	file, err := base64.StdEncoding.DecodeString(input.FileData)
-	return file, err == nil && len(file) >= 1 && len(file) <= maxFile
+	return file, scans, err == nil && len(file) >= 1 && len(file) <= maxFile
 }
 
 // parsed is file-parser's answer.
@@ -132,35 +150,56 @@ type parsed struct {
 	Cut   bool   `json:"cut"`
 }
 
-func (t *Tool) parsePDF(ctx context.Context, file []byte) (parsed, error) {
+// parsedScans is file-parser's answer to a caller that reads pictures.
+type parsedScans struct {
+	parsed
+	// Checked is how many pages file-parser looked at. It is not set by older
+	// versions, which know nothing of scans. What it did not look at must not be
+	// taken for text.
+	Checked *int   `json:"checked"`
+	Scans   []scan `json:"scans"` // ordered by page
+}
+
+// scan is a page whose text has to be read from its picture.
+type scan struct {
+	Page    int    `json:"page"`
+	JPEG    []byte `json:"jpeg"`
+	Missing string `json:"missing"` // why there is no picture
+	Garbled bool   `json:"garbled"` // the text of the page has no meaning
+}
+
+func (t *Tool) parsePDF(ctx context.Context, file []byte, scans int) (parsedScans, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://file-parser/parse", bytes.NewReader(file))
 	if err != nil {
-		return parsed{}, tool.BackendFailed("file-parser: bad request")
+		return parsedScans{}, tool.BackendFailed("file-parser: bad request")
 	}
 	req.Header.Set("Max-Wait-Ms", strconv.FormatInt(waitLeft(ctx).Milliseconds(), 10))
+	if scans >= 0 {
+		req.Header.Set("Max-Scans", strconv.Itoa(scans))
+	}
 	resp, err := t.client.Do(req)
 	if err != nil {
-		return parsed{}, tool.BackendFailed("file-parser: " + failure(err))
+		return parsedScans{}, tool.BackendFailed("file-parser: " + failure(err))
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxReply))
 	if err != nil {
-		return parsed{}, tool.BackendFailed("file-parser: " + failure(err))
+		return parsedScans{}, tool.BackendFailed("file-parser: " + failure(err))
 	}
 
 	switch resp.StatusCode {
 	case http.StatusOK:
-		var p parsed
+		var p parsedScans
 		if json.Unmarshal(body, &p) != nil || p.Pages < 1 {
-			return parsed{}, tool.BackendFailed("file-parser: malformed answer")
+			return parsedScans{}, tool.BackendFailed("file-parser: malformed answer")
 		}
 		return p, nil
 	case http.StatusUnprocessableEntity:
-		return parsed{}, unparsable(body)
+		return parsedScans{}, unparsable(body)
 	case http.StatusServiceUnavailable:
-		return parsed{}, tool.Busy("file-parser: busy")
+		return parsedScans{}, tool.Busy("file-parser: busy")
 	}
-	return parsed{}, tool.BackendFailed(fmt.Sprintf("file-parser: status %d", resp.StatusCode))
+	return parsedScans{}, tool.BackendFailed(fmt.Sprintf("file-parser: status %d", resp.StatusCode))
 }
 
 // waitLeft is how long the file may still wait for its turn, so that the time
@@ -227,11 +266,12 @@ func fromPDF(p parsed) (output, int) {
 }
 
 // cut shortens s to maxText bytes without splitting a character.
-func cut(s string) string {
-	if len(s) <= maxText {
+func cut(s string) string { return cutTo(s, maxText) }
+
+func cutTo(s string, n int) string {
+	if len(s) <= n {
 		return s
 	}
-	n := maxText
 	for !utf8.RuneStart(s[n]) {
 		n--
 	}

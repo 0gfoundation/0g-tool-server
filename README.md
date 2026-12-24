@@ -21,7 +21,7 @@ plain HTTP, so it must only be reachable from inside the CVM.
 | `internal/websearch` | the web search tool |
 | `internal/webfetch` | the web fetch tool; `link.go` decides which links are allowed |
 | `internal/fileparse` | the file parsing tool: checks the file, calls file-parser, counts the pages |
-| `internal/pdftext` | runs poppler with limits; only for file-parser |
+| `internal/pdftext` | runs poppler with limits; `scans.go` draws the pages without text; only for file-parser |
 | `internal/pdfgen` | writes the PDFs that the tests use |
 | `internal/exa` | Exa client: retries, timeouts, result clean-up; one file per Exa API |
 | `internal/redact` | removes personal data and secrets from a query, finds keys in a link |
@@ -139,11 +139,52 @@ The last two and the user name are also found when escaped, up to 5 times over.
   file. There is no sign of two kinds of damage: a page whose content is damaged
   can come out blank, and pages beyond the number that the file says are not
   read.
+- A caller that can read pictures adds `"ocr_pages": 10` to `input`: how many
+  scanned pages it wants, at most 10. See below.
 - `units` counts the pages from the first to the last one with text in the
   answer, blank ones in between included. Blank pages at the start and at the
   end are neither returned nor counted.
 - A PDF that needs a password to be opened is refused. One that only restricts
   printing or copying is read.
+
+#### Scanned pages
+
+With `ocr_pages`, the output of a PDF is its pages instead of one text:
+
+```json
+{"pages": 12, "truncated": false, "parts": [
+  {"page": 1, "text": "…"},
+  {"page": 2, "text": "2", "image": "<base64 JPEG>"},
+  {"page": 5, "missing": "limit"}
+]}
+```
+
+- A page is a scan if it has no text, if over 30% of its characters have no
+  meaning (broken fonts), or if it has fewer than 20 and its pictures together
+  take at least 20 square inches or half of the page. `image` is the page in
+  gray, 1280 pixels on its longer side. `text` is then the little that the page
+  has as text, if it has a meaning. Pages without text get their picture first.
+- `missing` stands for a picture. `limit`: there are more scans than `ocr_pages`,
+  or their pictures take more than 3.5 MiB. With `ocr_pages` 0, which only asks
+  which pages are scans, it is always that. `too_large`: one takes more than
+  1 MiB. `failed`: it could not be drawn, or not in time, it is over 6.4 times
+  as long as wide, or it has a picture and still came out blank.
+- Blank pages are left out, but not if they have pictures of a square inch or
+  more: poppler does not say when it cannot decode one, so a white scan is
+  `failed` as well. If it takes over 5 seconds to find out which pages are blank
+  among those that get no picture, the rest are listed as `limit`.
+- `truncated` is also true if only blank pages follow the last text that fits.
+- Not every loss can be seen. If a picture cannot be decoded but something else
+  on the page is visible, such as its number, `image` shows only that. A page with
+  a few words is taken for text if its other content is smaller pictures, such as
+  the two sides of an identity card on a sheet, or outlines or a pattern. Text in a font that is neither in the file nor in the image is not
+  in the picture, because the image has no fonts; if all of a page looks blank for
+  that reason, its text is returned as it is.
+- If the file lacks pages, none of its pages is drawn: it is not certain which is
+  which. That is not noticed if it also has more than 512 KiB of text.
+- `units` counts only the pages that come as text alone. It is 0 for a file of
+  scans.
+- A text file is answered as without `ocr_pages`.
 
 ### Errors
 
@@ -154,7 +195,7 @@ Errors are `{"error": {"message": "…", "type": "…", "code": "…"}}`:
 | 400 | `invalid_tool_input` | malformed request (including one whose `tool` is missing, null, empty or not a string, or with `model`), query length, a refused link, a file that is too large, or a query or link Exa refuses (such as prohibited content) |
 | 400 | `query_empty_after_redaction` | nothing left to search for |
 | 400 | `unsupported_file_type` | neither a PDF nor UTF-8 text |
-| 400 | `file_parse_failed` | the PDF is damaged (or its title or version holds a line that looks like a page count), encrypted, has no text (a scan), needs too much memory, or takes over 30 seconds |
+| 400 | `file_parse_failed` | the PDF is damaged (or its title or version holds a line that looks like a page count), encrypted, has no text (with `ocr_pages`: and no scan that can be drawn), needs too much memory, or takes over 30 seconds |
 | 404 | `unknown_tool` | unknown `tool` |
 | 429 | `tool_busy` | no turn within 5 seconds: too many files or large requests are running |
 | 502 | `tool_backend_failed` | Exa or file-parser failed or timed out |
@@ -238,7 +279,12 @@ volumes:
 `{"error": "<reason>"}`: 422 for `unreadable`, `crashed` (mostly for lack of
 memory), `no_text` and `timeout`, 413 `too_large`, 503 `busy` after 5 seconds
 without a free slot (there are four), 500 `internal`. The header `Max-Wait-Ms`
-shortens the 5 seconds. `GET /healthz` answers `ok`.
+shortens the 5 seconds. With the header `Max-Scans` (0 to 10) the answer also
+has `"scans": [{"page": 2, "jpeg": "…"}, {"page": 5, "missing": "limit"}]`, with
+`"garbled": true` for a page whose text has no meaning, and `"checked"`, the
+number of pages that were looked at; `no_text` then means that there is nothing
+to read as a picture either.
+`GET /healthz` answers `ok`.
 
 poppler is 25.12.0, from Alpine 3.25; the versions are pinned in `Dockerfile`.
 
