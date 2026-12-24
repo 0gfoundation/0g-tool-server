@@ -21,13 +21,16 @@ mysql() { dc exec -T -e MYSQL_PWD=123456 mysql "$@"; }
 # Each word of 12 characters or more is also searched as hex and as base64 at
 # the three byte alignments (the middle of the encoding, which does not depend
 # on the neighbours). Encoded in a container: BusyBox may have no base64.
-long=$(for w; do [ ${#w} -lt 12 ] || printf '%s\nx%s\nxx%s\n' "$w" "$w" "$w"; done)
+# The hex form is encoded too: a PDF holds its title in hex, and a request holds
+# the PDF in base64.
+hex() { printf %s "$1" | od -An -tx1 | tr -d ' \n'; }
+long=$(for w; do [ ${#w} -lt 12 ] || for w in "$w" "$(hex "$w")"; do printf '%s\nx%s\nxx%s\n' "$w" "$w" "$w"; done; done)
 encoded=$(printf '%s\n' "$long" | mysql sh -c 'while IFS= read -r l; do printf %s "$l" | base64 -w0; echo; done')
 [ "$(printf '%s\n' "$encoded" | grep -c '^[A-Za-z0-9+/=]\{16,\}$')" -eq "$(printf '%s\n' "$long" | wc -l)" ] || { echo "base64 failed" >&2; exit 1; }
 n=$#
 for w; do
   set -- "$@" -e "$w" # one -e per word: BusyBox takes a newline literally
-  [ ${#w} -lt 12 ] || set -- "$@" -e "$(printf %s "$w" | od -An -tx1 | tr -d ' \n')"
+  [ ${#w} -lt 12 ] || set -- "$@" -e "$(hex "$w")"
 done
 for b in $encoded; do set -- "$@" -e "$(printf %s "$b" | cut -c5-$((${#b} - 4)))"; done
 shift $n
@@ -52,7 +55,7 @@ report() { # name, a word it must hold, patterns; the source is in $src
   [ "$control" -gt 0 ] || fail "control not found: this source was not searched"
 }
 
-services="hardhat mysql tool-server broker"
+services="hardhat mysql tool-server file-parser broker"
 [ "$exa" = real ] || services="$services mockexa"
 for svc in $services; do
   id=$(dc ps -aq "$svc")
@@ -63,6 +66,7 @@ for svc in $services; do
     mysql) word="ready for connections" ;;
     tool-server) word='"tool run"' ;;
     broker) word="Whitelist: enabled" ;;
+    file-parser) word="file-parser listening" ;;
     mockexa) # logs nothing at all, by design: there is nothing to search
       [ ! -s "$src" ] || fail "mockexa wrote a log"
       printf '%-28s not searched: empty by design (checked)\n' "log $svc"
@@ -75,7 +79,18 @@ if dc exec -T broker sh -c 'cat /app/logs/inference.log.*' > "$src"; then
   report "broker log files" "Whitelist: enabled" "$@"
 else fail "cannot read the broker's log files"; fi
 
+# Files a container left: its own file system, and what file-parser has in
+# memory, which an export does not include.
 planted=scancontrol$$
+for svc in tool-server file-parser broker; do
+  if docker export "$(dc ps -aq "$svc")" > "$src"; then report "files of $svc" "root:x:0:0" "$@"
+  else fail "cannot read the files of $svc"; fi
+done
+nothing_left || fail "a file was left, see above"
+if dc exec -T file-parser sh -c "echo $planted > /tmp/$planted && find /tmp /run/file-parser && find /tmp -type f -exec cat {} + && rm /tmp/$planted" > "$src"; then
+  report "file-parser's /tmp" "$planted" "$@"
+else fail "cannot read file-parser's /tmp"; fi
+
 mysql mysql -uroot -e "DROP DATABASE IF EXISTS scan_control; CREATE DATABASE scan_control; CREATE TABLE scan_control.t (v TEXT); INSERT INTO scan_control.t VALUES ('$planted')"
 if mysql mysqldump -uroot --all-databases --skip-extended-insert > "$src"; then
   report "mysql dump" "$planted" "$@"

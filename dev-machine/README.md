@@ -1,7 +1,8 @@
 # Integration test on a TDX machine
 
-Runs tool-server behind the real broker, in one Docker Compose stack: a local
-hardhat chain, MySQL, the broker, tool-server and optionally `mockexa`. A test
+Runs tool-server and file-parser behind the real broker, in one Docker Compose
+stack: a local hardhat chain, MySQL, the broker with all three tools, the two
+servers and optionally `mockexa`. A test
 client talks to the broker directly. There is no router, gateway or billing.
 
 The same scripts run on a Mac, with the broker's mock TEE, and on a TDX dev
@@ -13,13 +14,12 @@ wallet keys are hardhat's published ones, and nothing touches a real chain.
 The broker, the 0G PC protocol and the contract come out of their repositories
 at the commits pinned in `build.sh`; tool-server is the commit checked out here.
 Uncommitted changes to it are not built; the client and the Dockerfiles here are
-used as they are. It needs Go 1.27 (or an older Go allowed to
+used as they are, and the client compiles `internal/pdfgen` from this checkout. It needs Go 1.27 (or an older Go allowed to
 download it) and a Docker whose `docker save` has `--platform`; the stack needs
 Compose 2.24 and, on its first start, the internet for the Solidity compiler.
 
-Until they are merged, the pinned commits are only on branches: the broker's on
-`jake11/tool-broker` (0g-serving-broker #814), the protocol's on
-`jake11/tool-protocol` (0g-pc-e2ee #291). Pin the merged commits afterwards.
+Until they are merged, the pinned commits are only on the branches of
+0g-serving-broker #814 and 0g-pc-e2ee #291. Pin the merged commits afterwards.
 
 CI does not build `client/`, whose dependencies are private: build it here after
 changing it.
@@ -36,15 +36,42 @@ export CONTRACT_REPO=...  # clone of 0g-serving-contract
 ```sh
 ./ctl.sh up mock
 ./ctl.sh client accept             # acceptance cases
-./ctl.sh client bench -n 50        # latency
+./ctl.sh client bench -n 50        # latency of every tool
+./ctl.sh isolation                 # file-parser: no network; stopped; restarts
+./ctl.sh client slow               # slow uploads: one just within the broker's limit, one past it (408)
+./ctl.sh load                      # 0 to 24 large files at once, about 3 minutes
+./ctl.sh client crowd -calls 30    # more searches and pages at once than the broker takes (also -calls 40)
 ./ctl.sh scan 13800138000 555-2671 '4111 1111' 192.168.77.13
 ./ctl.sh down
 ```
 
-`accept` puts a random marker in every query and records it. `scan` searches
-every log and MySQL for the markers, the first result URL of each `client search`
-and the words given, and fails on any hit. Run it before `down`: logs go with
+`accept` puts a random marker in the queries, links, file names and files it
+sends, except the few whose content is the point of the case, and records it. The
+content of `bench` and `load` has no marker. `scan` searches every log, MySQL, the files the containers left and
+file-parser's `/tmp` for the markers, the first result URL of each `client
+search` and the words given, and fails on any hit. Run it before `down`: logs go with
 their containers. For the same reason `up` refuses once the client has run.
+
+`load` keeps large files in flight and sends a search and a page every 200 ms. It
+counts the answers of each tool, and the memory of the three services. On the
+broker a file (a body over 1 MiB) takes one of 8 places for files, and other
+calls one of 20 shared places (a smaller file holds one of each); a full broker answers `429 tool_busy`, as does a
+tool server that had no slot for a file within 5 seconds. Fetching a signature
+takes no place: `200, signature 503` is a call that ran but whose signature was
+refused, and fails the run. Any answer but 200 to a search or a page while files
+are in flight is reported as `GOAL MISSED`: the cap on files is meant to prevent
+it. The latency is that of the call alone, and replies are not opened. Latency
+and memory only mean something on the dev machine, and there the client uses the
+same CPUs. A refused file is sent again after a second, so then fewer than N are
+in flight.
+
+`crowd` sends no files. It first holds the 20 shared places with calls to a
+mockexa that does not answer, and checks that each call past them is refused at
+once (within a second) with `429 tool_busy` in the error format, with
+`ZG-Failure-Source: upstream`.
+Then it sends waves of N searches and pages at once for 20 seconds and counts the
+answers: only 200 and that 429 pass, and each tool needs some 200s, at least
+one a wave in all; a 503 or an error in another format fails.
 
 ## On the dev machine, real TDX
 
@@ -54,7 +81,7 @@ Create `ssh_config` and `known_hosts` first, from `ssh_config.example`.
 ./deploy.sh images && ./deploy.sh files      # from the Mac
 ssh -F ssh_config tee-dev
 cd /dstack/persistent/tee-tool
-./ctl.sh up mock && ./ctl.sh client quote    # then accept, scan as above
+./ctl.sh up mock && ./ctl.sh client quote    # then the rest as above
 ./ctl.sh down
 ```
 
@@ -76,12 +103,13 @@ Only on the dev machine, only with a test key, never with real queries.
 EXA_KEY_FILE=/path/to/file ./deploy.sh key       # from the Mac, through stdin to .env
 # on the machine
 ./ctl.sh up real
-./ctl.sh client search && ./ctl.sh scan
+./ctl.sh client search && ./ctl.sh client fetch && ./ctl.sh scan
 ./ctl.sh down
 ./deploy.sh unkey                            # from the Mac: deletes .env
 ```
 
 Do not run `docker compose config` or `docker inspect` while the key is there:
 both print it. The client keeps a running total in `reports/exa-requests` and
-refuses to pass 100 requests; it counts 3 for each search, because tool-server
-may retry twice. `accept` and `bench` refuse to run against the real Exa.
+refuses to pass 100 requests; it counts 3 for each search or page, because
+tool-server may retry twice. Everything else that calls a tool refuses to run
+against the real Exa.
