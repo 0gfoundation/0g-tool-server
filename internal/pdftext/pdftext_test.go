@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -72,7 +73,7 @@ func TestParse(t *testing.T) {
 		{"blank pages around", pdfgen.Text("", "x", ""), "\fx\n\f\f", 3},
 		{"200 pages", pdfgen.Numbered("word", 200), first200.String(), 200},
 		{"201 pages", pdfgen.Numbered("word", 201), first200.String(), 201},
-		{"title that imitates a page count", pdfgen.Doc{Pages: strings.Split(strings.Repeat("x,", 249)+"x", ","), Title: "a\nPages:           7\nb"}.Bytes(), strings.Repeat("x\n\f", 200), 250},
+		{"title with line breaks", pdfgen.Doc{Pages: []string{"x"}, Title: "a\nPage 7\nb Pages: 7\n"}.Bytes(), "x\n\f", 1},
 		{"page tree that claims more", []byte(strings.Replace(three, "/Count 3", "/Count 9", 1)), "word 1\n\fword 2\n\fword 3\n\f", 9},
 		{"page that is missing", []byte(strings.Replace(three, "/Kids [8 0 R 10 0 R", "/Kids [8 0 R 90 0 R", 1)), "word 1\n\fword 3\n\f", 3},
 		{"form feeds in the text", pdfgen.Doc{Pages: []string{"xB", "", "By"}, ToUnicode: "0041000C000C0041"}.Bytes(), "xA  A\n\f\fA  Ay\n\f", 3},
@@ -214,15 +215,51 @@ type errReader struct{ err error }
 
 func (r errReader) Read([]byte) (int, error) { return 0, r.err }
 
+// TestImitatedPageCount checks that a file cannot say how much it costs. pdfinfo
+// prints the title before the page count and the subtype behind it.
+func TestImitatedPageCount(t *testing.T) {
+	p := newParser(t, 30*time.Second)
+	for _, d := range []pdfgen.Doc{
+		{Title: "a\nPages:           7\nb"},
+		{Subtype: "PDF/X-3:2002\nPages:           1"},
+		{Subtype: "PDF/X-3:2002\nPages: x"},
+		{Subtype: "PDF/X-3:2002\nPages: 1" + strings.Repeat("\nPage ", 5000)},
+		{Subtype: strings.Repeat("\nPage ", 5000) + "\nPages: 1"},
+	} {
+		d.Pages = []string{"x", "y", "z"}
+		if res, err := parse(p, d.Bytes()); err != ErrUnreadable {
+			t.Errorf("%.40q: %d pages, %v", d.Title+d.Subtype, res.Pages, err)
+		}
+	}
+}
+
+func TestLongLine(t *testing.T) {
+	l := &pageLines{}
+	for range 100 {
+		l.Write([]byte("Page 1 and so on"))
+	}
+	if len(l.line) != 100 {
+		t.Errorf("%d bytes are kept", len(l.line))
+	}
+}
+
 func TestPageCount(t *testing.T) {
 	for info, want := range map[string]int{
 		"Title: x\nPages:           12\nEncrypted: no\n": 12,
-		"Title: x\nPages: 9\nPages: 3\n":                 3,
+		"Title: Pages: 9\n Pages: 9\nPages: 3\n":         3,
+		"Pages: 3\nx\nPages: 3\n":                        0,
+		"Pages:\nPages: 3\n":                             0,
 		"":                                               0,
-		"\nPages: many\n":                                0,
+		"Pages: many\n":                                  0,
 	} {
-		if n, err := pageCount(info); n != want || (err != nil) != (want == 0) {
-			t.Errorf("%q: %d, %v", info, n, err)
+		for _, size := range []int{1, 7, 1000} { // it is written in pieces
+			l := &pageLines{}
+			for part := range slices.Chunk([]byte(info), size) {
+				l.Write(part)
+			}
+			if n, err := pageCount(l.lines); n != want || (err != nil) != (want == 0) {
+				t.Errorf("%q: %d, %v", info, n, err)
+			}
 		}
 	}
 }
@@ -254,15 +291,5 @@ func TestHead(t *testing.T) {
 	}
 	if n, err := fmt.Fprint(w, "fg"); n != 2 || err != nil || !w.cut || full != 1 || w.buf.String() != "abcde" {
 		t.Errorf("%d, %v, cut %t, full %d, %q", n, err, w.cut, full, &w.buf)
-	}
-}
-
-func TestTail(t *testing.T) {
-	w := &tail{limit: 10}
-	for i := range 1000 {
-		fmt.Fprintf(w, "%03d,", i)
-	}
-	if !strings.HasSuffix(string(w.buf), "98,999,") || len(w.buf) > 20 {
-		t.Errorf("kept %q", w.buf)
 	}
 }

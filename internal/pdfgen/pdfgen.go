@@ -26,6 +26,8 @@ type Doc struct {
 	ToUnicode string
 	// Title goes into the document information, as given.
 	Title string
+	// Subtype, if set, goes there too, as the version of PDF/X.
+	Subtype string
 	// Encrypt encrypts the file. It cannot be opened without UserPassword,
 	// unless that is empty.
 	Encrypt      bool
@@ -89,7 +91,11 @@ func (d Doc) Bytes() []byte {
 	w.object(5, "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /STSong-Light /CIDSystemInfo << /Registry "+
 		w.str(5, "Adobe")+" /Ordering "+w.str(5, "GB1")+" /Supplement 2 >> /DW 1000 /FontDescriptor 6 0 R >>")
 	w.object(6, "<< /Type /FontDescriptor /FontName /STSong-Light /Flags 6 /FontBBox [0 -200 1000 900] /ItalicAngle 0 /Ascent 800 /Descent -200 /CapHeight 800 /StemV 80 >>")
-	w.object(7, "<< /Title "+w.str(7, d.Title)+" >>")
+	info := "<< /Title " + w.str(7, d.Title)
+	if d.Subtype != "" {
+		info += " /GTS_PDFXVersion " + w.str(7, d.Subtype)
+	}
+	w.object(7, info+" >>")
 	for i, text := range d.Pages {
 		page, content := first+2*i, first+2*i+1
 		w.object(page, fmt.Sprintf("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents %d 0 R >>", content))

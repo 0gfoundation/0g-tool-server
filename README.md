@@ -154,7 +154,7 @@ Errors are `{"error": {"message": "…", "type": "…", "code": "…"}}`:
 | 400 | `invalid_tool_input` | malformed request (including one whose `tool` is missing, null, empty or not a string, or with `model`), query length, a refused link, a file that is too large, or a query or link Exa refuses (such as prohibited content) |
 | 400 | `query_empty_after_redaction` | nothing left to search for |
 | 400 | `unsupported_file_type` | neither a PDF nor UTF-8 text |
-| 400 | `file_parse_failed` | the PDF is damaged, encrypted, has no text (a scan), needs too much memory, or takes over 30 seconds |
+| 400 | `file_parse_failed` | the PDF is damaged (or its title or version holds a line that looks like a page count), encrypted, has no text (a scan), needs too much memory, or takes over 30 seconds |
 | 404 | `unknown_tool` | unknown `tool` |
 | 429 | `tool_busy` | no turn within 5 seconds: too many files or large requests are running |
 | 502 | `tool_backend_failed` | Exa or file-parser failed or timed out |
