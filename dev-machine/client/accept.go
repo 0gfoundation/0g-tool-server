@@ -147,6 +147,8 @@ func (t *suite) refused(r *reply, status int, code string) error {
 	}
 	typ := "invalid_request_error"
 	switch status {
+	case 403:
+		typ = "permission_error"
 	case 429:
 		typ = "rate_limit_error"
 	case 502:
@@ -217,7 +219,7 @@ func (t *suite) fails(name, mode, tool, input string, status int, code string, c
 
 // protocol runs what holds for every tool.
 func (t *suite) protocol(tool, input string) {
-	t.test(tool+": changing model or units breaks signature and opening", func() error {
+	t.test(tool+": changing tool or units breaks signature and opening", func() error {
 		s, _, res, err := t.call(tool, input, nil)
 		if err != nil {
 			return err
@@ -226,7 +228,8 @@ func (t *suite) protocol(tool, input string) {
 			field, value string
 			allowed      bool
 		}{
-			{"model", `"other-tool"`, false},
+			{"tool", `"other-tool"`, false},
+			{"tool", `"web-search-2"`, false},
 			{"usage", `{"units":0}`, false},
 			{"usage", `{"units":201}`, false},
 			{"x_0g_trace", `{"request_id":"r"}`, true}, // the router's to add
@@ -247,7 +250,7 @@ func (t *suite) protocol(tool, input string) {
 
 	t.test(tool+": a request in the clear is refused on every route", func() error {
 		for _, path := range []string{"/tools/run", "/v1/tools/run", "/chat/completions"} {
-			status, header, body, err := t.c.do(t.ctx, "POST", brokerURL+"/v1/proxy"+path, []byte(`{"model":"`+tool+`","input":`+input+`}`),
+			status, header, body, err := t.c.do(t.ctx, "POST", brokerURL+"/v1/proxy"+path, []byte(`{"tool":"`+tool+`","input":`+input+`}`),
 				http.Header{"Content-Type": {"application/json"}, "Authorization": {session(listedKey)}})
 			if err != nil {
 				return err
@@ -266,6 +269,7 @@ func (c *client) accept(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	t.toolField()
 	t.webSearch()
 	t.webFetch()
 	t.fileParse()
@@ -367,7 +371,10 @@ func (t *suite) webSearch() {
 		return t.backendCalls(0)
 	})
 
-	t.test("an account outside the whitelist and without funds: refused", func() error {
+	// A tool service serves only the whitelist (contract 8). The account has no
+	// funds either: a broker that looked it up before the whitelist would answer
+	// 400 get account from contract. ctl.sh checks that it left no row.
+	t.test("an account outside the whitelist: 403 tool_caller_not_allowed", func() error {
 		s, err := t.c.seal(t.c.encPub, "web-search", input)
 		if err != nil {
 			return err
@@ -376,8 +383,11 @@ func (t *suite) webSearch() {
 		if err != nil {
 			return err
 		}
-		if r.status != 400 || !strings.Contains(string(r.body), "get account from contract") || t.leaks(string(r.body)) {
-			return fmt.Errorf("%s, want 400 get account from contract", t.describe(r))
+		if err := t.refused(r, 403, "tool_caller_not_allowed"); err != nil {
+			return err
+		}
+		if src := r.header.Get("ZG-Failure-Source"); src != "client" {
+			return fmt.Errorf("ZG-Failure-Source %q, want client", src)
 		}
 		return t.backendCalls(0)
 	})

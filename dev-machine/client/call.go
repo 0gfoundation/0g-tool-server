@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
@@ -67,13 +68,17 @@ type sealed struct {
 	priv crypto.PrivateKey
 }
 
-func (c *client) seal(to crypto.PublicKey, model, input string) (*sealed, error) {
+func (c *client) seal(to crypto.PublicKey, tool, input string) (*sealed, error) {
+	name, _ := json.Marshal(tool)
+	return c.sealRequest(to, tool, wire.Request{"tool": name, "input": json.RawMessage(input)})
+}
+
+// sealRequest seals req as it is, for cases that add fields to it.
+func (c *client) sealRequest(to crypto.PublicKey, tool string, req wire.Request) (*sealed, error) {
 	priv, pub, err := crypto.GenerateRecipientKey()
 	if err != nil {
 		return nil, err
 	}
-	name, _ := json.Marshal(model)
-	req := wire.Request{"model": name, "input": json.RawMessage(input)}
 	if c.bind {
 		if req, err = wire.AttachResponseBind(wire.ProfileTool, req, priv); err != nil {
 			return nil, err
@@ -84,7 +89,7 @@ func (c *client) seal(to crypto.PublicKey, model, input string) (*sealed, error)
 		return nil, err
 	}
 	body, err := json.Marshal(env)
-	return &sealed{model, env, body, priv}, err
+	return &sealed{tool, env, body, priv}, err
 }
 
 func (c *client) open(s *sealed, frame wire.Response) (wire.Response, error) {
@@ -161,6 +166,13 @@ func (c *client) check(ctx context.Context, s *sealed, r *reply) (*result, error
 		return nil, errors.New("the response is not a JSON object")
 	}
 	var err error
+	// Only the trace may be left out of the AAD, and the broker leaves out exactly that.
+	var meta struct {
+		Unbound []string `json:"unbound_fields"`
+	}
+	if json.Unmarshal(res.frame["_e2ee"], &meta) != nil || !slices.Equal(meta.Unbound, []string{"x_0g_trace"}) {
+		return nil, fmt.Errorf("_e2ee.unbound_fields is %q, want [x_0g_trace]", meta.Unbound)
+	}
 	if res.sig, err = c.signature(ctx, r.header.Get("ZG-Res-Key")); err != nil {
 		return nil, err
 	}
@@ -177,9 +189,18 @@ func (c *client) check(ctx context.Context, s *sealed, r *reply) (*result, error
 		return nil, errors.New("the opened response has no output or no units")
 	}
 	res.units = *usage.Units
-	var tool string
-	if json.Unmarshal(res.opened["model"], &tool) != nil || tool != s.tool {
-		return nil, errors.New("the response is from another tool")
+	if tool, err := wire.ToolName(res.opened); err != nil || tool != s.tool {
+		return nil, fmt.Errorf("the response is from another tool: %q, %v", tool, err)
+	}
+	if _, ok := res.opened["model"]; ok {
+		return nil, errors.New("the response still has a model field")
+	}
+	// As a gateway does, after opening; and on the frame, as a router does before billing.
+	if err := wire.MatchToolResponse(s.env, res.opened); err != nil {
+		return nil, err
+	}
+	if err := wire.MatchToolResponse(s.env, res.frame); err != nil {
+		return nil, err
 	}
 	return res, nil
 }

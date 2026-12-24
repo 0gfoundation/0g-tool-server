@@ -31,7 +31,8 @@ func (o *outcomes) add(status string, took time.Duration) {
 // check fails on answers that no load explains, or if none was good.
 func (o *outcomes) check(tool string, loaded, needGood bool) error {
 	for status := range o.count {
-		// A signature must never be refused: the call has run and been paid for.
+		// While files are in flight a tool service may answer 429 tool_busy:
+		// with no free place the broker refuses so too (never 503).
 		busy := loaded && status == "429 tool_busy"
 		if status != "200" && !busy {
 			return fmt.Errorf("%s: unexpected answer: %s", tool, status)
@@ -53,8 +54,9 @@ func (o *outcomes) print(name string) {
 // load keeps a number of large files in flight for a while and meanwhile sends
 // a search and a page every 200 ms, whether or not the last was answered. It
 // shows what the other tools notice when files fill the broker or the tool
-// server: 429 tool_busy is either without a free place (on a tool service the
-// broker refuses with it too, never 503). Replies are counted, not opened: that would load this machine too.
+// server: both answer 429 tool_busy when they have no free place (the broker
+// never answers 503 on a tool service). Replies are counted, not opened: that
+// would load this machine too.
 func (c *client) load(ctx context.Context, files int, duration time.Duration) error {
 	big, err := c.seal(c.encPub, "file-parse", fileBody("load.pdf", bigPDF("a line of text", 200, maxFile-400_000)))
 	if err != nil {
@@ -111,13 +113,14 @@ func (c *client) load(ctx context.Context, files int, duration time.Duration) er
 	for _, tool := range slices.Sorted(maps.Keys(results)) {
 		results[tool].print(tool)
 	}
-	// The cap on files is there so that searches and pages get through: any
-	// answer to them but 200 while files are in flight (a 503, or a 429 from a
-	// full broker) is a goal missed, not an error of the run. It is reported
-	// apart, and load.sh carries on with the next level before it fails.
+	// The cap on files is there so that searches and pages get through: a 429
+	// tool_busy to them while files are in flight is a goal missed, not an error
+	// of the run. It is reported apart, and load.sh carries on with the next
+	// level before it fails. Any other answer but 200 (a 503 too) fails the run,
+	// and load.sh stops there.
 	for _, tool := range []string{"web-search", "web-fetch"} {
 		for _, status := range slices.Sorted(maps.Keys(results[tool].count)) {
-			if n := results[tool].count[status]; files > 0 && status != "200" {
+			if n := results[tool].count[status]; files > 0 && status == "429 tool_busy" {
 				fmt.Printf("GOAL MISSED  %s: %d calls answered %s while files were in flight\n", tool, n, status)
 			}
 		}

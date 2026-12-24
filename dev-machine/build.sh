@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 : "${BROKER_REPO:?clone of 0g-serving-broker}" "${PROTOCOL_REPO:?clone of 0g-pc-e2ee}" "${CONTRACT_REPO:?clone of 0g-serving-contract}"
-BROKER=${BROKER:-2330270d} PROTOCOL=db1f28c TOOL=$(git -C .. rev-parse --short "${TOOL:-HEAD}")
+BROKER=${BROKER:-4d0902cd} PROTOCOL=618ecad TOOL=$(git -C .. rev-parse --short "${TOOL:-HEAD}")
 echo "tool-server at $TOOL"
 # The contract commit broker $BROKER pins as its submodule api/libs/0g-serving-contract.
 # all-in-one's raven20241/hardhat-compute-network-contract:dev dates from 2025-05 and

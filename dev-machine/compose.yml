@@ -68,6 +68,9 @@ services:
       PORT: "3080"
       CONFIG_FILE: /etc/broker/config.yaml
       NETWORK: phala # only compose.mock-tee.yml changes it, which deploy.sh does not send
+      # The Go soft memory limit, such as 700MiB: BROKER_GOMEMLIMIT=700MiB ./ctl.sh up,
+      # which ctl.sh keeps for the commands after it.
+      GOMEMLIMIT: ${BROKER_GOMEMLIMIT:-off}
     volumes:
       - ./broker/config.yaml:/etc/broker/config.yaml:ro
     healthcheck:
