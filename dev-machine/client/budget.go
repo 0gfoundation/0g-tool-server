@@ -10,15 +10,15 @@ import (
 	"syscall"
 )
 
-// At most 100 requests to the real Exa in all. One search can make up to 3
+// At most 100 requests to the real Exa in all. One search or page can take up to 3
 // (tool-server retries a 429 twice), so each is counted as 3. The count lives on
 // the machine and survives runs.
 const (
-	exaBudget         = 100
-	requestsPerSearch = 3
+	exaBudget       = 100
+	requestsPerCall = 3
 )
 
-// spendBudget reserves one search, or refuses. It is reserved first, so a search
+// spendBudget reserves one call, or refuses. It is reserved first, so a call
 // that fails still counts in full.
 func spendBudget() error {
 	path := filepath.Join(reportsDir, "exa-requests")
@@ -44,11 +44,11 @@ func spendBudget() error {
 			return fmt.Errorf("%s does not hold a count", path)
 		}
 	}
-	after := used + requestsPerSearch
+	after := used + requestsPerCall
 	if after > exaBudget {
-		return fmt.Errorf("real Exa budget: %d of %d used, a search can add %d", used, exaBudget, requestsPerSearch)
+		return fmt.Errorf("real Exa budget: %d of %d used, a call can add %d", used, exaBudget, requestsPerCall)
 	}
-	fmt.Printf("real Exa budget: at most %d of %d used after this search\n", after, exaBudget)
+	fmt.Printf("real Exa budget: at most %d of %d used after this call\n", after, exaBudget)
 	// The count only grows, so this always covers the old one.
 	if _, err := f.WriteAt([]byte(strconv.Itoa(after)+"\n"), 0); err != nil {
 		return err

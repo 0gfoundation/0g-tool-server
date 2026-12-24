@@ -10,6 +10,8 @@ contractAddress: "0x0165878A594ca255338adfa4d48449f69242Eb8F"
 network:
   url: "http://hardhat:8545"
   chainID: 31337
+  # Public test value: hardhat's published default account 1. Never use it on a
+  # real chain.
   privateKeys:
     - 59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d # account 1
   transactionLimit: 5000000
@@ -31,12 +33,29 @@ service:
   targetUrl: "http://tool-server:8080"
   servingUrl: "http://broker:3080"
   model: "web-search"
+  modelPricing:
+    - model: "web-search"
+    - model: "web-fetch"
+    - model: "file-parse"
   verifiability: "TeeML"
   priceDenomination: "NATIVE"
   inputPrice: "0"
   outputPrice: "0"
 
+# As in the example: longer than the slowest tool, and the shared cap of 20.
+providerHttp:
+  totalTimeout: "50s"
+  responseHeaderTimeout: "50s"
+concurrencyLimit:
+  maxGlobalConcurrent: 20
+  # Files (bodies over 1 MiB) take one of these instead. The README and load assume 8.
+  maxFileParseConcurrent: 8
+
 whitelist:
   enabled: true
   userAddresses:
     - "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC" # account 2, the test client
+
+# Without it the broker does not send ZG-Failure-Source, which the router reads.
+monitor:
+  enable: true

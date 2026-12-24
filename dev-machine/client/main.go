@@ -1,10 +1,18 @@
 // Command client tests a tool broker directly, without the router or gateway.
 //
-//	client accept        the acceptance cases; needs mockexa behind the tool-server
-//	client bench [-n N]  latency, each step on its own; also needs mockexa
-//	client search        one search with a harmless query; the only one for real Exa
+//	client accept        the acceptance cases of all tools
+//	client degraded      what must still work while file-parser is stopped
+//	client slow          large files that are uploaded slowly
+//	client parse         one PDF, to see that file-parser is reachable
+//	client bench [-n N]  latency, each step on its own
+//	client load [-files N] [-for D]   large files in flight, and what others notice
+//	client crowd [-calls N] [-for D]  more searches and pages at once than the broker takes
+//	client search        one search with a harmless query
+//	client fetch         one page with a harmless link
 //	client quote         verify the TEE quote and save it to /reports
 //	client verify FILE   verify a saved quote again, elsewhere
+//
+// Only search and fetch run against the real Exa; the others need mockexa.
 //
 // It never prints a query, a result or a key: container logs may be public.
 package main
@@ -19,12 +27,13 @@ import (
 
 // The defaults fit compose.yml. The keys are hardhat's published test accounts.
 var (
-	brokerURL  = env("BROKER_URL", "http://broker:3080")
-	toolURL    = env("TOOL_URL", "http://tool-server:8080")
-	mockURL    = env("MOCK_URL", "http://mockexa:8080")
-	rpcURL     = env("RPC_URL", "http://hardhat:8545")
-	contract   = env("CONTRACT", "0x0165878A594ca255338adfa4d48449f69242Eb8F")
-	provider   = env("PROVIDER", "0x70997970C51812dc3A010C7d01b50e0d17dc79C8")
+	brokerURL = env("BROKER_URL", "http://broker:3080")
+	toolURL   = env("TOOL_URL", "http://tool-server:8080")
+	mockURL   = env("MOCK_URL", "http://mockexa:8080")
+	rpcURL    = env("RPC_URL", "http://hardhat:8545")
+	contract  = env("CONTRACT", "0x0165878A594ca255338adfa4d48449f69242Eb8F")
+	provider  = env("PROVIDER", "0x70997970C51812dc3A010C7d01b50e0d17dc79C8")
+	// Public test values: hardhat's published default accounts 2 and 3.
 	listedKey  = env("CLIENT_KEY", "5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a")
 	otherKey   = "7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6" // account 3, not in the whitelist
 	reportsDir = env("REPORTS", "/reports")
@@ -39,7 +48,7 @@ func env(name, fallback string) string {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: client accept|bench|search|quote|verify")
+		fmt.Fprintln(os.Stderr, "usage: client accept|degraded|slow|parse|bench|load|crowd|search|fetch|quote|verify")
 		os.Exit(2)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
@@ -53,15 +62,18 @@ func main() {
 func run(ctx context.Context, cmd string, args []string) error {
 	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 	n := fs.Int("n", 20, "samples per step, 20 or more")
+	files := fs.Int("files", 4, "large files in flight")
+	calls := fs.Int("calls", 30, "searches and pages at once, past the broker's cap")
+	duration := fs.Duration("for", 20*time.Second, "how long to keep up the load")
 	_ = fs.Parse(args)
 	if cmd == "bench" && *n < 20 {
 		return fmt.Errorf("-n must be 20 or more")
 	}
 	if os.Getenv("EXA") == "real" {
 		switch cmd {
-		case "accept", "bench":
+		case "accept", "degraded", "slow", "parse", "bench", "load", "crowd":
 			return fmt.Errorf("%s needs mockexa, not the real Exa", cmd)
-		case "search":
+		case "search", "fetch":
 			if err := spendBudget(); err != nil {
 				return err
 			}
@@ -86,8 +98,20 @@ func run(ctx context.Context, cmd string, args []string) error {
 		return c.accept(ctx)
 	case "bench":
 		return c.bench(ctx, *n)
+	case "degraded":
+		return c.degraded(ctx)
+	case "slow":
+		return c.slow(ctx)
+	case "parse":
+		return c.parseOnce(ctx)
+	case "load":
+		return c.load(ctx, *files, *duration)
+	case "crowd":
+		return c.crowd(ctx, *calls, *duration)
 	case "search":
-		return c.searchOnce(ctx)
+		return c.once(ctx, "web-search")
+	case "fetch":
+		return c.once(ctx, "web-fetch")
 	case "quote":
 		return nil
 	}

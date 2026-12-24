@@ -61,6 +61,7 @@ func session(key string) string {
 
 // sealed is a request on the wire and what is needed to open its response.
 type sealed struct {
+	tool string
 	env  wire.Request
 	body []byte
 	priv crypto.PrivateKey
@@ -83,7 +84,7 @@ func (c *client) seal(to crypto.PublicKey, model, input string) (*sealed, error)
 		return nil, err
 	}
 	body, err := json.Marshal(env)
-	return &sealed{env, body, priv}, err
+	return &sealed{model, env, body, priv}, err
 }
 
 func (c *client) open(s *sealed, frame wire.Response) (wire.Response, error) {
@@ -109,14 +110,22 @@ func (c *client) post(ctx context.Context, s *sealed, extra http.Header) (*reply
 	return &reply{status, header, body}, err
 }
 
+// statusError is an answer other than 200.
+type statusError int
+
+func (e statusError) Error() string { return fmt.Sprintf("status %d", int(e)) }
+
 func (c *client) signature(ctx context.Context, chatKey string) (proof.ChatSignature, error) {
 	var out proof.ChatSignature
 	if chatKey == "" {
 		return out, errors.New("the response has no ZG-Res-Key")
 	}
 	status, _, body, err := c.do(ctx, "GET", brokerURL+"/v1/proxy/signature/"+chatKey, nil, nil)
-	if err != nil || status != 200 {
-		return out, fmt.Errorf("get signature: status %d, %v", status, err)
+	if err == nil && status != 200 {
+		err = statusError(status)
+	}
+	if err != nil {
+		return out, fmt.Errorf("get signature: %w", err)
 	}
 	return out, json.Unmarshal(body, &out)
 }
@@ -137,7 +146,7 @@ type result struct {
 	frame  wire.Response // as received
 	opened wire.Response
 	sig    proof.ChatSignature
-	out    output
+	out    output // of a web search
 	units  int
 }
 
@@ -164,11 +173,12 @@ func (c *client) check(ctx context.Context, s *sealed, r *reply) (*result, error
 	var usage struct {
 		Units *int `json:"units"`
 	}
-	if json.Unmarshal(res.opened["output"], &res.out) != nil || json.Unmarshal(res.opened["usage"], &usage) != nil || usage.Units == nil {
+	if s.tool == "web-search" && json.Unmarshal(res.opened["output"], &res.out) != nil || len(res.opened["output"]) == 0 || json.Unmarshal(res.opened["usage"], &usage) != nil || usage.Units == nil {
 		return nil, errors.New("the opened response has no output or no units")
 	}
 	res.units = *usage.Units
-	if string(res.opened["model"]) != `"web-search"` {
+	var tool string
+	if json.Unmarshal(res.opened["model"], &tool) != nil || tool != s.tool {
 		return nil, errors.New("the response is from another tool")
 	}
 	return res, nil

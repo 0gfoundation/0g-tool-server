@@ -38,7 +38,27 @@ services:
   tool-server:
     image: tool-server:dev
     platform: linux/amd64
-    stop_grace_period: 20s
+    volumes: ["parser-socket:/run/file-parser:ro"]
+    stop_grace_period: 40s
+
+  file-parser: # as in "Running file-parser" of the repository's README
+    image: file-parser:dev
+    platform: linux/amd64
+    network_mode: none
+    volumes: ["parser-socket:/run/file-parser"]
+    user: "65532:65532"
+    read_only: true
+    tmpfs: ["/tmp:size=64m,mode=1777,noexec,nosuid,nodev"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    # 2 CPUs. Not "cpus: 2": dstack pins dockerd to CPU 0, so it sees one CPU and
+    # refuses more. This limit is the same and is not checked against that.
+    cpu_period: 100000
+    cpu_quota: 200000
+    mem_limit: 2304m
+    memswap_limit: 2304m
+    pids_limit: 64
+    stop_grace_period: 40s
 
   broker:
     image: broker:dev
@@ -59,6 +79,7 @@ services:
       hardhat: {condition: service_healthy}
       mysql: {condition: service_healthy}
       tool-server: {condition: service_started}
+      file-parser: {condition: service_started}
 
   client:
     image: tee-tool-client:dev
@@ -72,3 +93,8 @@ services:
 
 volumes:
   mysql-data:
+  parser-socket:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=64k,mode=0700,uid=65532,gid=65532,noexec,nosuid,nodev
