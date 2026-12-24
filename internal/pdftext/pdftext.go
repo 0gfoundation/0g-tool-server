@@ -150,11 +150,11 @@ func read(ctx context.Context, path string) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	info := &tail{limit: 4 << 10}
+	info := &pageLines{}
 	if err := run(ctx, info, "pdfinfo", path); err != nil {
 		return Result{}, err
 	}
-	pages, err := pageCount(string(info.buf))
+	pages, err := pageCount(info.lines)
 	if err != nil {
 		return Result{}, err
 	}
@@ -162,6 +162,10 @@ func read(ctx context.Context, path string) (Result, error) {
 	res := Result{Pages: pages, Cut: cut}
 	var read int
 	res.Text, read = markPages(broken, plain)
+	if read > pages {
+		// It would be charged for too few. No file is known that gets here.
+		return Result{}, ErrUnreadable
+	}
 	if read < min(pages, MaxPages) {
 		res.Cut = true // poppler skips a page that it cannot find
 	}
@@ -201,19 +205,23 @@ func markPages(broken, plain string) (string, int) {
 	return string(text), pages
 }
 
-// pageCount reads the last "Pages:" line of pdfinfo's output. The lines before
-// it hold the title and other text of the file, which can imitate it; those
-// after it do not.
-func pageCount(info string) (int, error) {
-	const label = "\nPages:"
-	i := strings.LastIndex(info, label)
-	if i < 0 {
-		return 0, errors.New("pdfinfo printed no page count")
+// pageCount reads the "Pages:" line of pdfinfo's output. Lines before and after
+// it quote the file, line breaks included, and can imitate it. The pages are
+// charged for, so a file with two such lines is refused.
+func pageCount(lines []string) (int, error) {
+	const label = "Pages:"
+	count := ""
+	for _, line := range lines {
+		if n, ok := strings.CutPrefix(line, label); ok {
+			if count != "" {
+				return 0, ErrUnreadable
+			}
+			count = label + n
+		}
 	}
-	line, _, _ := strings.Cut(info[i+len(label):], "\n")
-	n, err := strconv.Atoi(strings.TrimSpace(line))
+	n, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(count, label)))
 	if err != nil {
-		return 0, errors.New("pdfinfo printed a malformed page count")
+		return 0, errors.New("pdfinfo printed no page count")
 	}
 	return n, nil
 }
@@ -268,16 +276,27 @@ func (h *head) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// tail keeps at least the last limit bytes.
-type tail struct {
-	buf   []byte
-	limit int
+// pageLines keeps the lines of pdfinfo's output that begin with "Page", which is
+// at most two for each page and one for all, unless the file imitates them.
+type pageLines struct {
+	lines []string
+	line  []byte // the start of the current one
 }
 
-func (t *tail) Write(p []byte) (int, error) {
-	t.buf = append(t.buf, p...)
-	if len(t.buf) > 2*t.limit {
-		t.buf = append(t.buf[:0], t.buf[len(t.buf)-t.limit:]...)
+func (l *pageLines) Write(p []byte) (int, error) {
+	const longest, most = 100, 3 * MaxPages
+	for rest := p; len(rest) > 0; {
+		part, after, ended := bytes.Cut(rest, []byte("\n"))
+		l.line = append(l.line, part[:min(len(part), longest-len(l.line))]...)
+		if ended {
+			// "Pages:" is always kept, so that a second one is noticed.
+			if bytes.HasPrefix(l.line, []byte("Pages:")) && len(l.lines) < 2*most ||
+				bytes.HasPrefix(l.line, []byte("Page ")) && len(l.lines) < most {
+				l.lines = append(l.lines, string(l.line))
+			}
+			l.line = l.line[:0]
+		}
+		rest = after
 	}
 	return len(p), nil
 }
