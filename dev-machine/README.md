@@ -19,7 +19,8 @@ download it) and a Docker whose `docker save` has `--platform`; the stack needs
 Compose 2.24 and, on its first start, the internet for the Solidity compiler.
 
 Until they are merged, the pinned commits are only on the branches of
-0g-serving-broker #814 and 0g-pc-e2ee #291. Pin the merged commits afterwards.
+0g-serving-broker #819 and the 0g-pc-e2ee tool `tool` field branch. Pin the
+merged commits afterwards.
 
 CI does not build `client/`, whose dependencies are private: build it here after
 changing it.
@@ -40,7 +41,9 @@ export CONTRACT_REPO=...  # clone of 0g-serving-contract
 ./ctl.sh isolation                 # file-parser: no network; stopped; restarts
 ./ctl.sh client slow               # slow uploads: one just within the broker's limit, one past it (408)
 ./ctl.sh load                      # 0 to 24 large files at once, about 3 minutes
+# The broker with a Go memory limit: down, then BROKER_GOMEMLIMIT=700MiB ./ctl.sh up mock
 ./ctl.sh client crowd -calls 30    # more searches and pages at once than the broker takes (also -calls 40)
+./ctl.sh wide                      # 8 MB sealed requests the broker must refuse undecoded
 ./ctl.sh scan 13800138000 555-2671 '4111 1111' 192.168.77.13
 ./ctl.sh down
 ```
@@ -52,18 +55,49 @@ file-parser's `/tmp` for the markers, the first result URL of each `client
 search` and the words given, and fails on any hit. Run it before `down`: logs go with
 their containers. For the same reason `up` refuses once the client has run.
 
+The broker serves a tool only to its whitelist, here the test client's account.
+`accept` also calls it as an account outside the whitelist, with no funds: it must
+get 403 `tool_caller_not_allowed` (`ZG-Failure-Source: client`), nothing may reach
+tool-server or mockexa, and afterwards `ctl.sh` checks MySQL: no row in the
+per-user tables, none not whitelisted in `hourly_usage_stat`, and that account's
+address nowhere. Not covered here: that a tool broker with the whitelist off or
+empty refuses to start; the broker's config unit tests cover it.
+
 `load` keeps large files in flight and sends a search and a page every 200 ms. It
 counts the answers of each tool, and the memory of the three services. On the
 broker a file (a body over 1 MiB) takes one of 8 places for files, and other
 calls one of 20 shared places (a smaller file holds one of each); a full broker answers `429 tool_busy`, as does a
 tool server that had no slot for a file within 5 seconds. Fetching a signature
 takes no place: `200, signature 503` is a call that ran but whose signature was
-refused, and fails the run. Any answer but 200 to a search or a page while files
-are in flight is reported as `GOAL MISSED`: the cap on files is meant to prevent
-it. The latency is that of the call alone, and replies are not opened. Latency
+refused, and fails the run. A `429 tool_busy` to a search or a page while files
+are in flight is reported as `GOAL MISSED`, and `load` goes on to the next level
+before it fails: the cap on files is meant to prevent it. Any other answer but
+200 (a 503 too) fails the run at once. The latency is that of the call alone, and replies are not opened. Latency
 and memory only mean something on the dev machine, and there the client uses the
 same CPUs. A refused file is sent again after a second, so then fewer than N are
 in flight.
+
+`wide` sends sealed searches with 8 MB added that the broker must refuse without
+decoding the bulk: some 700,000 top-level members (refused for the count, past
+16384, without decoding them) and a `sealed_fields` of some 2.8 million empty
+names (refused for the 16 KiB outside the ciphertext, without decoding the
+names). Each kind is sent five times on its own, on a broker just restarted
+(three restarts: run nothing else meanwhile), while the broker's memory is
+sampled. Its median time to the answer must
+be within twice that of a baseline of the same size (one string member, refused
+for its size) plus 100 ms, and the broker must hold at most 50 MiB more than
+before. Both limits are this suite's choice; a broker that decoded these requests
+would hold many times their size. The time of `sealed_fields` is only reported:
+refusing it takes time in step with the number of names, a known issue
+(contract 3.2), and it can be over the limit; its memory is still checked. `accept` checks the exact refusals at the
+boundary (16384 members: refused for the size; 16385, also with one name
+repeated: for the count) and that a body that is not an object is still
+`encryption_required` past the count. Not covered: the same refusals from a broker
+that has no key (this stack's always has one), and a tool server's own
+`unknown_tool` through the broker (502 `tool_backend_failed`): the tool server
+here serves every tool the broker can name. Nor tool-server's own wait for a
+slot for a large request: the `429 tool_busy` for a file in `accept` comes from
+file-parser's queue, and tool-server's unit tests cover the other.
 
 `crowd` sends no files. It first holds the 20 shared places with calls to a
 mockexa that does not answer, and checks that each call past them is refused at

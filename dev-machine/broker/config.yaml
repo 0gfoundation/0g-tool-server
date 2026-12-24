@@ -29,6 +29,7 @@ logger:
 
 service:
   type: "tool"
+  ownedBy: "0G Foundation" # owned_by in GET /v1/tools: the router lists only these
   providerType: "decentralized"
   targetUrl: "http://tool-server:8080"
   servingUrl: "http://broker:3080"

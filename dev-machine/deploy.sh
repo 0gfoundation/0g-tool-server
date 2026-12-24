@@ -20,7 +20,7 @@ images)
   ;;
 files)
   remote "mkdir -p $DIR/broker $DIR/reports && rm -f $DIR/compose.mock-tee.yml"
-  COPYFILE_DISABLE=1 tar --no-xattrs -c compose.yml compose.tdx.yml compose.mock-exa.yml compose.real-exa.yml ctl.sh scan.sh isolation.sh load.sh broker/config.yaml | remote "tar -x -o -C $DIR"
+  COPYFILE_DISABLE=1 tar --no-xattrs -c compose.yml compose.tdx.yml compose.mock-exa.yml compose.real-exa.yml ctl.sh scan.sh isolation.sh load.sh wide.sh broker/config.yaml | remote "tar -x -o -C $DIR"
   ;;
 key)
   # The key never becomes an argument or output: the file goes to sed's input,

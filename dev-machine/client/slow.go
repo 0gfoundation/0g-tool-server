@@ -73,7 +73,7 @@ func (c *client) slow(ctx context.Context) error {
 	direct := func(over time.Duration) <-chan error {
 		done := make(chan error, 1)
 		go func() {
-			r, err := c.postSlowly(ctx, toolURL+"/tools/run", []byte(`{"model":"file-parse","input":`+input+`}`),
+			r, err := c.postSlowly(ctx, toolURL+"/tools/run", []byte(`{"tool":"file-parse","input":`+input+`}`),
 				http.Header{"Content-Type": {"application/json"}}, over)
 			switch {
 			case err != nil:

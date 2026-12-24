@@ -3,6 +3,9 @@
 /known_hosts
 /.build/
 /.exa
+/.gomemlimit
 /.scan.*
 /.load*
+/.wide*
 /reports/
+/client/client

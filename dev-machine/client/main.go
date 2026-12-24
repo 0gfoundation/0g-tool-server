@@ -7,6 +7,7 @@
 //	client bench [-n N]  latency, each step on its own
 //	client load [-files N] [-for D]   large files in flight, and what others notice
 //	client crowd [-calls N] [-for D]  more searches and pages at once than the broker takes
+//	client wide -case K  sealed requests of 8 MB the broker must refuse unread (wide.sh)
 //	client search        one search with a harmless query
 //	client fetch         one page with a harmless link
 //	client quote         verify the TEE quote and save it to /reports
@@ -22,6 +23,8 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 )
 
@@ -35,7 +38,7 @@ var (
 	provider  = env("PROVIDER", "0x70997970C51812dc3A010C7d01b50e0d17dc79C8")
 	// Public test values: hardhat's published default accounts 2 and 3.
 	listedKey  = env("CLIENT_KEY", "5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a")
-	otherKey   = "7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6" // account 3, not in the whitelist
+	otherKey   = "7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6" // account 3, not in the whitelist, no funds; ctl.sh greps for its address
 	reportsDir = env("REPORTS", "/reports")
 )
 
@@ -48,10 +51,13 @@ func env(name, fallback string) string {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: client accept|degraded|slow|parse|bench|load|crowd|search|fetch|quote|verify")
+		fmt.Fprintln(os.Stderr, "usage: client accept|degraded|slow|parse|bench|load|crowd|wide|search|fetch|quote|verify")
 		os.Exit(2)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	// Every command ends in 10 minutes.
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	ctx, cancel = context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 	if err := run(ctx, os.Args[1], os.Args[2:]); err != nil {
 		fmt.Println("FAILED:", err)
@@ -65,13 +71,14 @@ func run(ctx context.Context, cmd string, args []string) error {
 	files := fs.Int("files", 4, "large files in flight")
 	calls := fs.Int("calls", 30, "searches and pages at once, past the broker's cap")
 	duration := fs.Duration("for", 20*time.Second, "how long to keep up the load")
+	kind := fs.String("case", "", "wide: baseline, members or fields")
 	_ = fs.Parse(args)
 	if cmd == "bench" && *n < 20 {
 		return fmt.Errorf("-n must be 20 or more")
 	}
 	if os.Getenv("EXA") == "real" {
 		switch cmd {
-		case "accept", "degraded", "slow", "parse", "bench", "load", "crowd":
+		case "accept", "degraded", "slow", "parse", "bench", "load", "crowd", "wide":
 			return fmt.Errorf("%s needs mockexa, not the real Exa", cmd)
 		case "search", "fetch":
 			if err := spendBudget(); err != nil {
@@ -108,6 +115,8 @@ func run(ctx context.Context, cmd string, args []string) error {
 		return c.load(ctx, *files, *duration)
 	case "crowd":
 		return c.crowd(ctx, *calls, *duration)
+	case "wide":
+		return c.wide(ctx, *kind)
 	case "search":
 		return c.once(ctx, "web-search")
 	case "fetch":
