@@ -162,7 +162,7 @@ With `ocr_pages`, the output of a PDF is its pages instead of one text:
 - A page is a scan if it has no text, if over 30% of its characters have no
   meaning (broken fonts), or if it has fewer than 20 and its pictures together
   take at least 20 square inches or half of the page. `image` is the page in
-  gray, 1280 pixels on its longer side. `text` is then the little that the page
+  gray, 1280 pixels on its longer side (1281 for some square pages). `text` is then the little that the page
   has as text, if it has a meaning. Pages without text get their picture first.
 - `missing` stands for a picture. `limit`: there are more scans than `ocr_pages`,
   or their pictures take more than 3.5 MiB. With `ocr_pages` 0, which only asks
@@ -177,13 +177,17 @@ With `ocr_pages`, the output of a PDF is its pages instead of one text:
 - Not every loss can be seen. If a picture cannot be decoded but something else
   on the page is visible, such as its number, `image` shows only that. A page with
   a few words is taken for text if its other content is smaller pictures, such as
-  the two sides of an identity card on a sheet, or outlines or a pattern. Text in a font that is neither in the file nor in the image is not
-  in the picture, because the image has no fonts; if all of a page looks blank for
-  that reason, its text is returned as it is.
+  the two sides of an identity card on a sheet, or outlines or a pattern. Text in
+  a font that is neither in the file nor in the image is not in the picture,
+  because the image has no fonts; if all of a page looks blank for that reason,
+  its text is returned as it is. A page is left out as blank if all it shows is
+  within some 3% of the shade of its background, or if poppler draws nothing and
+  lists no picture, as for one with an unknown color space or for drawings nested
+  very deeply. Garbled text that is mostly ordinary symbols is taken for text.
 - If the file lacks pages, none of its pages is drawn: it is not certain which is
   which. That is not noticed if it also has more than 512 KiB of text.
 - `units` counts only the pages that come as text alone. It is 0 for a file of
-  scans.
+  scans, also for the few words on them and for those that are `missing`.
 - A text file is answered as without `ocr_pages`.
 
 ### Errors
