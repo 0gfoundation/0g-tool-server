@@ -162,8 +162,9 @@ With `ocr_pages`, the output of a PDF is its pages instead of one text:
 - A page is a scan if it has no text, if over 30% of its characters have no
   meaning (broken fonts), or if it has fewer than 20 and its pictures together
   take at least 20 square inches or half of the page. `image` is the page in
-  gray, 1280 pixels on its longer side (1281 for some square pages). `text` is then the little that the page
-  has as text, if it has a meaning. Pages without text get their picture first.
+  gray, 1280 pixels on its longer side (1281 for some square pages). `text` is
+  then the little that the page has as text, if it has a meaning. Pages without
+  text get their picture first.
 - `missing` stands for a picture. `limit`: there are more scans than `ocr_pages`,
   or their pictures take more than 3.5 MiB. With `ocr_pages` 0, which only asks
   which pages are scans, it is always that. `too_large`: one takes more than

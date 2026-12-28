@@ -273,6 +273,7 @@ func (c *client) accept(ctx context.Context) error {
 	t.webSearch()
 	t.webFetch()
 	t.fileParse()
+	t.scans()
 	return t.done()
 }
 

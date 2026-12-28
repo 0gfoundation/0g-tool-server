@@ -63,6 +63,18 @@ per-user tables, none not whitelisted in `hourly_usage_stat`, and that account's
 address nowhere. Not covered here: that a tool broker with the whitelist off or
 empty refuses to start; the broker's config unit tests cover it.
 
+`accept` also covers scanned pages (`ocr_pages`): which pages come as text and
+which as pictures, that the pictures are gray, 1280 pixels on the longer side and
+of the right kind of page (a line, or more), the units, that no page is lost when
+four files are read at once, and that over 3 MiB of pictures make it back through
+the broker. Two pictures of the same kind that change places are not noticed. The
+case of four files needs a machine that draws a page within 5 seconds and reads
+the files within 30, and a search meanwhile must take under 2: on a slower one it
+fails, with pages that are `failed` or files refused. The files are generated; no
+model reads the pictures, so how well real scans can be read is not covered.
+Pictures do not hold the marker: for `scan` a piece of one is recorded, as base64.
+A picture left somewhere as a plain JPEG is not found.
+
 `load` keeps large files in flight and sends a search and a page every 200 ms. It
 counts the answers of each tool, and the memory of the three services. On the
 broker a file (a body over 1 MiB) takes one of 8 places for files, and other
