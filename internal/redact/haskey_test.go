@@ -31,7 +31,7 @@ func TestHasKey(t *testing.T) {
 func longLinks() map[string]string {
 	m := map[string]string{}
 	for _, unit := range []string{
-		"密码=", "password=", "sk-", "sk-a", "sk-aaaaaaaaaaaaaaaa-", "sk_live_", "eyJ", "eyJaaaaaaaa.", "eyJaaaaaaaa.aaaaaaaa.", "asian", "AKIA", "xoxb-", "SG.", "%73k-", "a", "1", "-",
+		"密码=", "password=", "sk-", "sk-a", "sk-aaaaaaaaaaaaaaaa-", "sk_live_", "eyJ", "eyJaaaaaaaa.", "eyJaaaaaaaa.aaaaaaaa.", "asian", "AKIA", "1,", "255, ", "xprv", "5H", "&sig=", "xoxb-", "SG.", "%73k-", "a", "1", "-",
 	} {
 		m[unit] = strings.Repeat(unit, 2048/len([]rune(unit)))
 	}

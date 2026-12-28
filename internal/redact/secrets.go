@@ -1,8 +1,12 @@
 package redact
 
 import (
+	"bytes"
+	"encoding/base64"
 	"regexp"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 var (
@@ -63,8 +67,19 @@ var (
 	// OpenAI-style keys, which 0G Router's own sk- / pk- / mk- keys follow.
 	dashKey = regexp.MustCompile(`(?:sk|pk|mk)-[A-Za-z0-9_-]{16,}`)
 
+	// Links that let whoever has them post, and the signature of an Azure one.
+	webhook = regexp.MustCompile(`(?i:hooks\.slack\.com` + slash + `(?:services|workflows|triggers)|discord(?:app)?\.com` + slash + `api` + slash + `(?:v[0-9]+` + slash + `)?webhooks` + slash + `[0-9]+)` +
+		`(?:` + slash + `[A-Za-z0-9_-]+)+`)
+	signedLink = regexp.MustCompile(`(?:[?&;]|\\u0026|%26)sig=[A-Za-z0-9%+/_-]{30,}=*`)
+
+	basicAuth = regexp.MustCompile(`(?i:basic)(?:%20|["'` + "`" + ` +]){1,6}([A-Za-z0-9+/]{4,}=*)`)
+
 	bearer = regexp.MustCompile(`(?i:bearer(?: token)?)[ :="'<]+[A-Za-z0-9._~+/=-]{16,}`)
 )
+
+const slash = `(?:\\?/|%2[Ff])`
+
+var slashes = regexp.MustCompile(slash)
 
 // cjk is Chinese text and its punctuation.
 const cjk = `\p{Han}\x{3000}-\x{303F}`
@@ -121,8 +136,23 @@ type secretPattern struct {
 	accept func(string, span) (span, bool)
 }
 
-// keyPatterns find the secrets that a fixed prefix gives away.
-var keyPatterns = []secretPattern{{jwt, token}, {prefixedKey, token}, {dashKey, dashed}}
+// keyPatterns find the secrets that show by themselves what they are.
+var keyPatterns = append([]secretPattern{{jwt, token}, {prefixedKey, token}, {dashKey, dashed}, {webhook, webhookKey}, {signedLink, whole}}, walletPatterns...)
+
+// webhookKey tells a real link from one in the documentation, which ends in
+// words or in "XXXX". A key is a long part of the path in mixed case, with a
+// digit or without the hyphens of a title.
+func webhookKey(s string, m span) (span, bool) {
+	for _, part := range slashes.Split(s[m.start:m.end], -1) {
+		if len(part) >= 20 && strings.ToLower(part) != part && strings.ToUpper(part) != part &&
+			(strings.ContainsAny(part, "0123456789") || !strings.ContainsAny(part, "-_")) {
+			return m, true
+		}
+	}
+	return m, false
+}
+
+func whole(_ string, m span) (span, bool) { return m, true }
 
 // token and dashed accept a key. Its prefix can also start an ordinary
 // hyphenated name, so the match must look random as well.
@@ -138,7 +168,8 @@ func dashed(s string, m span) (span, bool) {
 // because of the letter before it.
 var telegramPath = regexp.MustCompile(`/bot[0-9]{8,10}:AA[A-Za-z0-9_-]{33}`)
 
-// HasKey reports whether s contains a key with a known prefix, or a JWT. It is
+// HasKey reports whether s contains a key with a known prefix, a JWT, the private
+// key of a wallet, or a link that is a secret. It is
 // for text that is too long for Redact, such as a link, and must be refused
 // rather than changed.
 func HasKey(s string) bool {
@@ -151,13 +182,20 @@ func HasKey(s string) bool {
 			return true
 		}
 	}
-	return false
+	return len(findByteLists(norm)) > 0
 }
 
 func findSecrets(s string) []span {
-	whole := func(_ string, m span) (span, bool) { return m, true }
 	bearerToken := func(s string, m span) (span, bool) {
 		return m, !isAlnum(before(s, m.start)) && looksRandom(s[m.start+len("bearer"):m.end])
+	}
+	// The base64 of "user:password". Ordinary words after "basic" can be base64
+	// as well, but do not decode to text with a ":".
+	basicLogin := func(s string, m span) (span, bool) {
+		value := strings.TrimRight(basicAuth.FindStringSubmatch(s[m.start:m.end])[1], "=")
+		login, err := base64.RawStdEncoding.DecodeString(value)
+		return m, err == nil && !isAlnum(before(s, m.start)) && bytes.Contains(login, []byte(":")) &&
+			utf8.Valid(login) && !bytes.ContainsFunc(login, unicode.IsControl)
 	}
 	cutBlock := func(s string, m span) (span, bool) {
 		// The last, short line of the body, unless it reads as a word.
@@ -169,13 +207,13 @@ func findSecrets(s string) []span {
 
 	var out []span
 	for _, p := range append([]secretPattern{
-		{pemBlock, whole}, {pemCut, cutBlock}, {bearer, bearerToken}, {credentialLink, credentials},
+		{pemBlock, whole}, {pemCut, cutBlock}, {bearer, bearerToken}, {basicAuth, basicLogin}, {credentialLink, credentials},
 	}, keyPatterns...) {
 		found := scan(s, p.re, p.accept)
 		out = append(out, found...)
 		s = blank(s, found)
 	}
-	return out
+	return append(out, findByteLists(s)...)
 }
 
 // escaped is a URL escape ("%3D") or a spelled-out control character ("\n"),

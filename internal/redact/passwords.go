@@ -6,15 +6,16 @@ import (
 )
 
 // keyField is a field that holds a key ("api_key", "aws_secret_access_key").
-const keyField = `(?i:(?:api|access|secret|private)[_-]?key|secret|token)`
+const keyField = `(?i:(?:api|access|secret|private|account)[_-]?key|secret|token)`
 
 var (
-	passwordField = regexp.MustCompile(`^(?:(?i:password|passwd|pwd|pass)[0-9]?|密码[0-9]?[是为]?|` + keyField + `)`)
+	passwordField = regexp.MustCompile(`^(?:(?i:(?:password|passwd|pwd)[0-9]?(?: +is)?|pass[0-9]?|pw(?: +is)?)|(?:密码|口令)[0-9]?[是为]?|` + keyField + `)`)
 	// passwordLabel is the field and its separator. The field may end a longer
 	// name ("DB_PASSWORD") and be quoted or indexed ("cfg['password'] = "). The
 	// end covers code that joins strings ("password=" + "x").
-	passwordLabel = regexp.MustCompile(`(?:(?i:password|passwd|pwd|pass)[0-9]?|密码[0-9]?[是为]?|` + keyField + `)(?:\\?["'` + "`" + `])?\]? *(?::?=+>?|:) *(?:["'] ?\+ ?)?`)
+	passwordLabel = regexp.MustCompile(`(?:(?i:(?:password|passwd|pwd)[0-9]?(?: +is)?|pass[0-9]?|pw(?: +is)?)|(?:密码|口令)[0-9]?[是为]?|` + keyField + `)(?:\\?["'` + "`" + `])?\]? *(?::?=+>?|:) *(?:["'] ?\+ ?)?`)
 
+	shortField   = regexp.MustCompile(`^(?i:pw)(?: |$)`)
 	onlyKeyField = regexp.MustCompile(`^` + keyField + `$`)
 	// modelToken is the start of a model setting ("pad_token=[PAD]"), and
 	// notKey a value that is a constant, a tag or a function call.
@@ -67,6 +68,17 @@ func findPasswords(s string) []span {
 			(!assign || passWord.MatchString(s[:m.start])) {
 			return m, false
 		}
+		// "pw" ends other words, "KPW" is a currency, and "pw=1000" is a setting:
+		// the value has to look like a password. "淘口令" is a shopping link.
+		if shortField.MatchString(field) {
+			if isAlnum(before(s, m.start)) {
+				return m, false
+			}
+			assign = false
+		}
+		if strings.HasPrefix(field, "口令") && strings.HasSuffix(s[:m.start], "淘") {
+			return m, false
+		}
 		// Key fields are common words in code, so a comparison ("token == x")
 		// and an arrow function ("token => …") do not count; "'token' => 'x'" does.
 		if onlyKeyField.MatchString(field) {
@@ -97,12 +109,14 @@ func findPasswords(s string) []span {
 		valueRE, next := proseValue, nextColon
 		if assign {
 			valueRE, next = assignedValue, nextAssign
+		} else if strings.Contains(sep, "=") { // "?pw=1000&ph=800"
+			next = nextAssign
 		}
-		value := valueRE.FindString(s[m.end:])
+		// Cut first: with many fields, looking to the end from each is slow.
+		value := valueRE.FindString(beforePassword(s[m.end:]))
 		if loc := next.FindStringIndex(value); loc != nil {
 			value = value[:loc[0]]
 		}
-		value = beforePassword(value)
 		if !assign {
 			// "账号密码：admin hunter2", "密码：root / hunter2"
 			if two := userThenPassword.FindStringSubmatch(s[m.end:]); two != nil && looksLikePassword(two[2]) &&
@@ -123,7 +137,8 @@ func leftover(value string) bool {
 }
 
 // passwordColon is a password field inside a value ("api_key=x,password: y").
-var passwordColon = regexp.MustCompile(`(?:^|[^A-Za-z0-9_-])["']?(?i:password|passwd|pwd|密码)["']?[:=]`)
+// The short ones are more likely part of a password, unless something ends it.
+var passwordColon = regexp.MustCompile(`(?:^|[^A-Za-z0-9_-])["']?(?i:password|passwd|pwd|密码)["']?[:=]|[,;& ]["']?(?i:pw|口令)["']?[:=]`)
 
 // beforePassword cuts value where a password field starts, which must keep its
 // name to be found.
