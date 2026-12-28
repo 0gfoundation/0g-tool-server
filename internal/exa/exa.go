@@ -33,6 +33,19 @@ const (
 	retryBudget = 2 * time.Second
 	// retryBackoff is the first wait when there is no Retry-After; it doubles.
 	retryBackoff = 250 * time.Millisecond
+
+	// After pingAfter without anything from Exa, a connection is checked with a
+	// ping, and given up when no answer comes in time. This finds one that died
+	// without a sign, as when a firewall forgets it. HTTP/2 puts all requests on
+	// one connection, and one that times out does not close it: without the
+	// pings, all would fail until the system gives up on the connection.
+	//
+	// Giving up fails every request on the connection, so searches and contents
+	// each have their own. A search has little time: both waits fit in
+	// requestTimeout. Contents can be slow, and a short stall must not end them.
+	pingAfter         = 3 * time.Second
+	searchPingTimeout = 1500 * time.Millisecond
+	fetchPingTimeout  = 6 * time.Second
 )
 
 // MaxDuration is the longest Search can take.
@@ -62,11 +75,16 @@ func New(baseURL, apiKey string) (*Client, error) {
 	}
 	// A redirect would send the query and the key to another host.
 	stay := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	transport := func(pingTimeout time.Duration) *http.Transport {
+		t := http.DefaultTransport.(*http.Transport).Clone()
+		t.HTTP2 = &http.HTTP2Config{SendPingTimeout: pingAfter, PingTimeout: pingTimeout}
+		return t
+	}
 	return &Client{
 		baseURL: strings.TrimRight(baseURL, "/"),
 		apiKey:  apiKey,
-		http:    &http.Client{Timeout: requestTimeout, CheckRedirect: stay},
-		fetch:   &http.Client{CheckRedirect: stay}, // Fetch sets a deadline
+		http:    &http.Client{Transport: transport(searchPingTimeout), Timeout: requestTimeout, CheckRedirect: stay},
+		fetch:   &http.Client{Transport: transport(fetchPingTimeout), CheckRedirect: stay}, // Fetch sets a deadline
 		sleep:   sleep,
 	}, nil
 }
