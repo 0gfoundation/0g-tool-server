@@ -9,8 +9,8 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
           cache: false # no dependencies, so no go.sum
@@ -20,11 +20,11 @@ jobs:
   image:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: docker build --platform linux/amd64 --target tool-server .
       - run: docker build --platform linux/amd64 --target mockexa .
       - run: docker build --platform linux/amd64 --target file-parser .
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: go.mod
           cache: false
@@ -39,6 +39,8 @@ jobs:
     permissions:
       contents: read
       packages: write
+      id-token: write # with attestations, to sign where an image came from
+      attestations: write
     strategy:
       fail-fast: false
       matrix:
@@ -55,6 +57,7 @@ jobs:
           TOKEN: ${{ github.token }}
         run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
       - name: Build and push
+        id: push
         run: |
           docker buildx build --platform linux/amd64 --target "$TARGET" \
             --provenance=false --push --metadata-file meta.json \
@@ -62,4 +65,13 @@ jobs:
             --label "org.opencontainers.image.revision=$GITHUB_SHA" \
             --tag "$IMAGE:$GITHUB_SHA" .
           digest=$(jq -er '."containerimage.digest"' meta.json)
-          echo "\`$IMAGE@$digest\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+      # Last, so that an image without an attestation is not listed.
+      - name: Report the digest
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: echo "\`$IMAGE@$DIGEST\`" >> "$GITHUB_STEP_SUMMARY"
