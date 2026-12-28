@@ -311,7 +311,8 @@ func draw(ctx context.Context, path string, page, room int) picture {
 	}
 	p := picture{jpeg: out.buf.Bytes()}
 	size, err := jpeg.DecodeConfig(bytes.NewReader(p.jpeg))
-	if err != nil || max(size.Width, size.Height) > scanSide {
+	// Of some square pages poppler rounds a side up, to one pixel more.
+	if err != nil || max(size.Width, size.Height) > scanSide+1 {
 		return picture{missing: Failed}
 	}
 	img, err := jpeg.Decode(bytes.NewReader(p.jpeg))

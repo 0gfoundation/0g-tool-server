@@ -35,7 +35,7 @@ func brief(t *testing.T, scans []Scan) string {
 			t.Errorf("page %d: %d bytes, missing %q", s.Page, len(s.JPEG), s.Missing)
 		}
 		if s.JPEG != nil {
-			if c, err := jpeg.DecodeConfig(bytes.NewReader(s.JPEG)); err != nil || max(c.Width, c.Height) != scanSide {
+			if c, err := jpeg.DecodeConfig(bytes.NewReader(s.JPEG)); err != nil || max(c.Width, c.Height) != scanSide && (c.Width != scanSide+1 || c.Height != scanSide) {
 				t.Errorf("page %d: %dx%d, %v", s.Page, c.Width, c.Height, err)
 			}
 		}
@@ -83,6 +83,8 @@ func TestScans(t *testing.T) {
 		{"long page", pdfgen.Doc{Pages: []string{""}, Scanned: []int{1}, MediaBox: "0 0 600 3800"}.Bytes(), 10, "1"},
 		{"too long to read", pdfgen.Doc{Pages: []string{sentence, ""}, Scanned: []int{2}, MediaBox: "0 0 600 3900"}.Bytes(), 10, "2:failed"},
 		{"huge page", pdfgen.Doc{Pages: []string{""}, Scanned: []int{1}, MediaBox: "0 0 14400 14400"}.Bytes(), 10, "1"},
+		{"square page", pdfgen.Doc{Pages: []string{""}, Scanned: []int{1}, MediaBox: "0 0 432 432"}.Bytes(), 10, "1"},
+		{"blank square page", pdfgen.Doc{Pages: []string{sentence, ""}, MediaBox: "0 0 864 864"}.Bytes(), 10, ""},
 		{"broken picture", pdfgen.Doc{Pages: []string{sentence, "", "Page 3"}, Broken: []int{2, 3}}.Bytes(), 10, "2:failed 3:failed"},
 		{"broken picture, but not all of the page", pdfgen.Doc{Pages: []string{sentence, "Page 2"}, Broken: []int{2}, Lined: []int{2}}.Bytes(), 10, "2"},
 		{"card with a number", pdfgen.Doc{Pages: []string{""}, MediaBox: "0 0 216 360", Drawing: []byte(card)}.Bytes(), 10, "1"},
@@ -139,6 +141,30 @@ func TestDraw(t *testing.T) {
 	stop()
 	if got := scans(over, path, "\f", 10); len(got.List) != 1 || got.List[0].Missing != Failed {
 		t.Errorf("time is up: %+v", got)
+	}
+}
+
+// TestDrawing checks that a picture is gray and shows only the visible part of
+// the page: here the left half, without the line on the right.
+func TestDrawing(t *testing.T) {
+	newParser(t, 0)
+	path, err := save(bytes.NewReader(pdfgen.Doc{Pages: []string{""}, MediaBox: "0 0 600 600] /CropBox [0 0 300 600",
+		Drawing: []byte("1 0 0 rg 50 100 200 200 re f 0 g 400 100 100 400 re f")}.Bytes()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.Remove(path)
+	img, err := jpeg.Decode(bytes.NewReader(draw(context.Background(), path, 1, maxScan).jpeg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := img.Bounds(); b.Dx() != scanSide/2 || b.Dy() != scanSide {
+		t.Errorf("%dx%d", b.Dx(), b.Dy())
+	}
+	// In the middle of the red square.
+	r, g, b, _ := img.At(scanSide/4, scanSide*2/3).RGBA()
+	if max(r, g, b)-min(r, g, b) > 0x400 || r > 0xc000 {
+		t.Errorf("not gray: %x %x %x", r, g, b)
 	}
 }
 

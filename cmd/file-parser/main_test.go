@@ -119,7 +119,10 @@ func TestScans(t *testing.T) {
 		}
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
-		var got struct{ Scans []pdftext.Scan }
+		var got struct {
+			Scans   []pdftext.Scan
+			Checked *int
+		}
 		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 			t.Fatal(err)
 		}
@@ -134,6 +137,9 @@ func TestScans(t *testing.T) {
 		}
 		if rec.Code != c.status || scans != c.scans || drawn != c.drawn {
 			t.Errorf("Max-Scans %q: %d, %d scans, %d drawn; want %+v", c.header, rec.Code, scans, drawn, c)
+		}
+		if (got.Checked != nil) != (c.scans >= 0) {
+			t.Errorf("Max-Scans %q: checked is there: %t", c.header, got.Checked != nil)
 		}
 	}
 }
