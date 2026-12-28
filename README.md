@@ -38,6 +38,7 @@ Inside `internal/redact`:
 | `reading.go` | chooses between two readings when adjacent numbers compete for digits |
 | `normalize.go`, `scan.go` | helpers shared by the rules |
 | `secrets.go`, `passwords.go`, `hex_secrets.go`, `mnemonic.go` | keys, passwords, seed phrases |
+| `wallet.go` | private keys of wallets, told from addresses and signatures by a checksum or their public key |
 | `email.go`, `id_card.go`, `phone.go`, `private_ip.go` | one file per kind of item |
 
 ## Interface
@@ -112,7 +113,8 @@ characters. Refused are:
 - a parameter named like a secret (`token=…`, `api_key=…`, `X-Amz-Signature=…`),
   in the query or the fragment. Without a `=` it is just a word: `#api-key` is
   fine;
-- a key with a known prefix, anywhere in the link.
+- a key with a known prefix or the private key of a wallet, anywhere in the
+  link; a link that is itself a secret, such as a Slack webhook.
 
 The last two and the user name are also found when escaped, up to 5 times over.
 

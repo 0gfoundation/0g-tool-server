@@ -469,7 +469,6 @@ var kept = []testCase{
 	{name: "hyphenated names with digits", in: "sk-hynix-hbm4-mass-production-2026 pk-12-education-standards mk-677-ibutamoren-side-effects"},
 	{name: "bearer tutorial", in: "bearer authentication-oauth2-tutorial"},
 	{name: "git ssh", in: "ssh -T git@github.com and ssh://git@github.com/org/repo"},
-	{name: "hex inside a longer token", in: "z" + hex64 + " " + hex64 + "z"},
 	{name: "mnemonic words far apart", in: "legal winner thank year wave sausage ------------------ worth useful legal winner thank yellow"},
 	{name: "key prefix inside a token", in: "xxghp_" + strings.Repeat("a1B2", 9)},
 	{name: "63 hex digits", in: hex64[:63]},

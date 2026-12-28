@@ -23,7 +23,7 @@ import (
 type Type string
 
 const (
-	Secret    Type = "secret"     // password, API key, JWT, bearer token, PEM private key
+	Secret    Type = "secret"     // password, API key, JWT, bearer token, login, private key other than hex
 	HexSecret Type = "hex_secret" // 64 or more hex digits
 	Mnemonic  Type = "mnemonic"   // 12 or more consecutive English BIP-39 words
 	Email     Type = "email"
