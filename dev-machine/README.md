@@ -60,7 +60,7 @@ it plaintext. Without `GATEWAY_REPO` the gateway images are not rebuilt.
 # The broker with a Go memory limit: down, then BROKER_GOMEMLIMIT=700MiB ./ctl.sh up mock
 ./ctl.sh client crowd -calls 30    # more searches and pages at once than the broker takes (also -calls 40)
 ./ctl.sh wide                      # 8 MB sealed requests the broker must refuse undecoded
-./ctl.sh edge                      # the broker's edges (below), about 6 minutes
+./ctl.sh edge                      # the broker's edges (below), about 8 minutes
 ./ctl.sh edge-nginx                # the same broker behind its own nginx.tool.conf
 ./ctl.sh scan 13800138000 555-2671 '4111 1111' 192.168.77.13
 ./ctl.sh down
@@ -93,7 +93,16 @@ it plaintext. Without `GATEWAY_REPO` the gateway images are not rebuilt.
   gets, not which bound gave it);
 - the broker's open connections to tool-server, counted in its network
   namespace: some just after a search, none 35 s later (its 30 s idle limit);
-  then searches after 35 s, 65 s and 95 s idle still answer.
+  then searches after 35 s, 65 s and 95 s idle still answer;
+- last, the broker stopped as a deploy stops it (`docker stop`: SIGTERM, and
+  SIGKILL at its 40 s grace) right after a search: shutdown must write the
+  usage it has not written yet. MySQL's general log must show no write to
+  `hourly_usage_stat` from the search until this stop's "Shutting down server"
+  line (less 50 ms, as that line's timestamp is taken a little late), and one
+  from then on; a periodic write before is tried again, at most 5 times. The
+  broker must exit 0; every search is counted once; no line about usage
+  dropped. The same container is started again, so the logs scan reads are
+  kept; `edge-nginx` recreates `nginx-tool`, which resolves the broker once.
 
 One run covers the monitor state that is up, and prints it: run it after `up
 mock` and after `up mock monitor-off`. `edge-nginx` starts the `nginx-tool`
