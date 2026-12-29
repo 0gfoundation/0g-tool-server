@@ -28,6 +28,13 @@ func TestAllowed(t *testing.T) {
 		"https://a.example/config#password", "https://a.example/api#api-key", "https://a.example/#什么是-token", "https://a.example/?q=C%23+secret", "https://a.example/?token",
 		"https://a.example/swap?inputToken=x&outputToken=y&token0=a&token1=b&token2=c&auth0=d&key1=e", "https://二〇二四.中国/", "https://🇺🇸.example.com/", "https://データ.example.com/", "https://a.example/?u=https://b.example&mail=bob@example.com",
 		"https://a.example/?u=" + url.QueryEscape("https://b.example/?u="+url.QueryEscape("https://c.example/a b")),
+		// names that are as common for something else, with an ordinary value
+		"https://a.example/?key=c-major", "https://a.example/?key=Am", "https://a.example/?key=F-sharp+minor", "https://a.example/?key=c%20major", "https://a.example/?key=c%252Dmajor", "https://a.example/?key=手机", "https://a.example/?key=" + url.QueryEscape("手机"), "https://a.example/?key=",
+		"https://a.example/?key=" + strings.Repeat("a", 24),
+		"https://a.example/?code=600519", "https://a.example/?code=USD", "https://a.example/?code=zh-Hans", "https://a.example/?code=B08N5WRWNW", "https://a.example/?code=not_found",
+		"https://a.example/?sid=26/12/28/1234567", "https://a.example/?ticket=PROJ-1234", "https://a.example/?session_id=1042", "https://a.example/?ticket=INFRA-12345", "https://a.example/?code=SKU-2024-00123", "https://a.example/?code=covid-19-vaccine", "https://a.example/?code=AccessDenied", "https://a.example/?code=INVALID_ARGUMENT",
+		"https://a.example/?code=aB3dE5fG7h", "https://a.example/?code=diagnosis+E.11.9.A", "https://a.example/?code=10,20,30,40,50", "https://a.example/?code=10:20:30:40:50", "https://a.example/?code=C%23", "https://a.example/?key=F%23m", "https://a.example/?key=B♭", "https://a.example/?key=F♯", "https://a.example/?key=don't", "https://a.example/?key=हिन्दी", "https://a.example/?key=c%252525252Dmajor", "https://a.example/?key=हिन्दीहिन्दीहिन्दी",
+		"https://a.example/?code=ERR_INCOMPLETE_CHUNKED_ENCODING", "https://a.example/?error_code=DEPTH_ZERO_SELF_SIGNED_CERT", "https://a.example/?code=urn:ogc:def:crs:EPSG::4326", "https://a.example/?geocode=37.781157,-122.398720,1mi", "https://a.example/?unicode=%E2%9C%93", "https://a.example/?laptop=x1&ssid=home", "https://a.example/?zipcode=94105-1234&countrycode=x&inside=" + key,
 	} {
 		if !allowed(l) {
 			t.Errorf("refused %.100s", l)
@@ -51,14 +58,26 @@ func TestAllowed(t *testing.T) {
 		"key": {"https://a.example/sk-" + key, "https://a.example/ghp_" + key + "/x", "https://a.example/?q=sk-" + key, "https://a.example/?q=%73k-" + key, "https://a.example/?q=%2573k-" + key, "https://a.example/#sk-" + key,
 			"https://a.example/%25252525252541"},
 	}
-	for _, name := range []string{"token", "access_token", "key", "api_key", "sig", "signature", "secret", "password",
+	for _, name := range []string{"token", "access_token", "api_key", "sig", "signature", "secret", "password",
 		"TOKEN", "Api-Key", "apiKey", "X-Amz-Signature", "X-Amz-Credential", "X-Amz-Security-Token", "X-Goog-Signature", "AWSAccessKeyId", "client_secret", "refresh_token", "id_token", "auth", "pwd", "sign", "token[]",
 		"private_token", "csrf_token", "bot_token", "password1", "api_key_id", "secrets", "passcode", "passwd", "passphrase", "subscription-key", "jwt", "bearer",
 		"secret_token", "xsrf_token", "verification_token", "confirmation_token", "invite_token", "x-api-token", "my_api_token", "github_token", "user_token", "login_token", "reset_token", "session_token", "bearer_token", "auth_token",
 		"authorization", "pass", "app_key", "x-auth-key", "secret_key", "private_key", "access_key", "credentials",
+		"otp", "OTP", "totp", "email_otp", "otp_token", "oauth_verifier", "code_verifier", "access_code", "accessCode", "auth_code", "authorization_code", "verification_code", "otp_code",
 		"%74oken", "%2574oken", "api%5Fkey", "acce%73s_token"} {
 		refused["parameter"] = append(refused["parameter"], "https://a.example/?"+name+"=x", "https://a.example/p?a=1&"+name+"=x&b=2")
 	}
+	// Names that are as common for something else, with the value of a secret.
+	for _, name := range []string{"code", "CODE", "sid", "ticket", "session_id", "sessionid", "JSESSIONID", "PHPSESSID", "ASP.NET_SessionId", "key", "%63ode", "code[]", "code2", "session", "sess", "login_code", "reset_code", "oobCode", "service_ticket", "laravel_session", "session_key", "connect.sid", "user_session"} {
+		for _, value := range []string{key, "3f2a9c81d04be7665a10", "ST-1856339-aA5Yuvrxzpv8Tau1cYQ7", "4/0AX4XfWhq7Zt9Lk2", "4%252F0AX4XfWhq7Zt9Lk2", strings.Repeat("7", 25), strings.Repeat("a", 25), "abcdeFGhijk", "AbCdefghijk", "a1b2c3d4e5f", "ab~cd", "AccessDeniedToIt", "a-" + strings.Repeat("b", 25), "0b9f6a1e-52c4-4d7a-9e38-7c1d2f5a6b80"} {
+			refused["value"] = append(refused["value"], "https://a.example/?"+name+"="+value, "https://a.example/p?a=1&"+name+"="+value+"&b=2", "https://a.example/#"+name+"="+value,
+				"https://a.example/?u="+url.QueryEscape("https://b.example/?"+name+"="+value))
+		}
+	}
+	for _, value := range []string{"hunter2", "123456", "2026-12-28", "aBcD", "AccessDenied", "correct-horse-battery-staple"} { // "key" takes words only
+		refused["value"] = append(refused["value"], "https://a.example/?key="+value)
+	}
+	refused["value"] = append(refused["value"], "https://a.example/p;jsessionid=0A1B2C3D4E5F60718293A4B5C6D7E8F9?a=1")
 	refused["parameter"] = append(refused["parameter"], "https://a.example/#access_token=x", "https://a.example/#/cb?token=x", "https://a.example/?a=1;token=x", "https://a.example/p;token=x",
 		"https://a.example/?a=1%26token=x", "https://a.example/?u="+url.QueryEscape("https://b.example/?token=x"), "https://a.example/?u="+url.QueryEscape("https://b.example/?u="+url.QueryEscape("https://c.example/?token=x")))
 	for rule, links := range refused {
@@ -72,7 +91,7 @@ func TestAllowed(t *testing.T) {
 
 // TestAllowedIsFast uses links of the greatest length built to be slow.
 func TestAllowedIsFast(t *testing.T) {
-	for _, unit := range []string{"密码=", "&password", "sk-", "sk-aaaaaaaaaaaaaaaa-", "eyJaaaaaaaa.", "%2525252573k-", "%2525252541", "%", "%25", "://", "://a:", "&", "a"} {
+	for _, unit := range []string{"密码=", "&password", "&key=%2541", "&code=a-", "sk-", "sk-aaaaaaaaaaaaaaaa-", "eyJaaaaaaaa.", "%2525252573k-", "%2525252541", "%", "%25", "://", "://a:", "&", "a"} {
 		l := "https://a.example/%2525252541?" // the escape makes for the most rounds
 		for len([]rune(l+unit)) <= maxLinkChars {
 			l += unit
