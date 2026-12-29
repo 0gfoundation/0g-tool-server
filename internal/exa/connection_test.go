@@ -2,7 +2,7 @@ package exa
 
 import (
 	"context"
-	"crypto/tls"
+	"crypto/x509"
 	"io"
 	"net"
 	"net/http"
@@ -26,14 +26,14 @@ func newConnTest(t *testing.T, delay *atomic.Int64) (*Client, *proxy) {
 	srv.StartTLS()
 	t.Cleanup(srv.Close)
 	p := newProxy(t, srv.Listener.Addr().String())
-	c, err := New("https://"+p.addr, "test-key")
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+	c, err := New("https://"+p.addr, "test-key", roots)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, client := range []*http.Client{c.http, c.fetch} {
-		transport := client.Transport.(*http.Transport)
-		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} // the test server's own certificate
-		t.Cleanup(transport.CloseIdleConnections)
+		t.Cleanup(client.CloseIdleConnections)
 	}
 	return c, p
 }

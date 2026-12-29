@@ -33,7 +33,7 @@ changing it.
 export BROKER_REPO=...    # clone of 0g-serving-broker
 export PROTOCOL_REPO=...  # clone of 0g-pc-e2ee
 export CONTRACT_REPO=...  # clone of 0g-serving-contract
-./build.sh                # TOOL=<commit> builds another tool-server
+./build.sh                # TOOL=<commit> builds another tool-server, if it has the image target tool-server-mockexa
 # for the round with the gateway, also:
 export GATEWAY_REPO=...   # clone of 0g-pc-e2ee with both gateway commits
 GATEWAY=<commit> GATEWAY_BASE=<main commit> ./build.sh

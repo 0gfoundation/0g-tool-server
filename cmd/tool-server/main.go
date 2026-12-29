@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -38,15 +39,26 @@ func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, os.Getenv, log, nil); err != nil {
+	up, err := newUpstream(os.Getenv)
+	if err == nil {
+		err = run(ctx, os.Getenv, up, log, nil)
+	}
+	if err != nil {
 		log.Error("tool-server stopped", "error", err.Error())
 		os.Exit(1)
 	}
 }
 
+// upstream is what a build fixes; see newUpstream.
+type upstream struct {
+	exaURL     string
+	roots      *x509.CertPool
+	listenAddr string
+}
+
 // run serves until ctx ends, then lets running requests finish. ready, if not
 // nil, receives the listening address.
-func run(ctx context.Context, getenv func(string) string, log *slog.Logger, ready func(net.Addr)) error {
+func run(ctx context.Context, getenv func(string) string, up upstream, log *slog.Logger, ready func(net.Addr)) error {
 	// net/http's client reports stray upstream data here, content included.
 	stdlog.SetOutput(io.Discard)
 
@@ -54,9 +66,9 @@ func run(ctx context.Context, getenv func(string) string, log *slog.Logger, read
 	if key == "" {
 		return errors.New("EXA_API_KEY is not set")
 	}
-	client, err := exa.New(or(getenv("EXA_BASE_URL"), "https://api.exa.ai"), key)
+	client, err := exa.New(up.exaURL, key, up.roots)
 	if err != nil {
-		return fmt.Errorf("EXA_BASE_URL: %w", err)
+		return err
 	}
 
 	files, err := fileparse.New(or(getenv("FILE_PARSER_SOCKET"), "/run/file-parser/file-parser.sock"))
@@ -64,7 +76,7 @@ func run(ctx context.Context, getenv func(string) string, log *slog.Logger, read
 		return fmt.Errorf("FILE_PARSER_SOCKET: %w", err)
 	}
 
-	return serve(ctx, or(getenv("LISTEN_ADDR"), ":8080"), log, ready, allTools(client, files)...)
+	return serve(ctx, up.listenAddr, log, ready, allTools(client, files)...)
 }
 
 // allTools lists the tools of the service.

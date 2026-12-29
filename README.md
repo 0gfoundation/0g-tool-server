@@ -221,9 +221,19 @@ Errors are `{"error": {"message": "…", "type": "…", "code": "…"}}`:
 | Variable | Default | |
 | --- | --- | --- |
 | `EXA_API_KEY` | none, required | never put it in an image, a log or this repository |
-| `EXA_BASE_URL` | `https://api.exa.ai` | point it at `mockexa` in tests |
 | `FILE_PARSER_SOCKET` | `/run/file-parser/file-parser.sock` | the Unix socket of file-parser; without a file-parser, only file parsing fails |
-| `LISTEN_ADDR` | `:8080` | |
+
+No variable changes where queries go. tool-server listens on port 8080 and sends
+queries and links to `https://api.exa.ai` only, directly even if `HTTPS_PROXY`
+is set. It accepts only a certificate that leads to a root in the image's
+`/etc/ssl/certs/ca-certificates.crt`, whatever `SSL_CERT_FILE` and
+`SSL_CERT_DIR` say, and does not start without that file. So outside the image
+it may not start; on a Mac it does not.
+
+For tests there is another build, with the tag `mockexa` (image target
+`tool-server-mockexa`). It reads `EXA_BASE_URL` (default `http://mockexa:8080`)
+and `LISTEN_ADDR` (default `:8080`), and refuses an `https` address, the only
+kind the real Exa should get. It is never published. Do not deploy it.
 
 file-parser has only `FILE_PARSER_SOCKET`, with the same default.
 
@@ -342,6 +352,7 @@ go test -run '^$' -fuzz '^FuzzAdjacentNumbers$' -fuzztime 45s ./internal/redact
 docker build --platform linux/amd64 --target tool-server -t tool-server .
 docker build --platform linux/amd64 --target file-parser -t file-parser .
 docker build --platform linux/amd64 --target mockexa -t mockexa .
+docker build --platform linux/amd64 --target tool-server-mockexa -t tool-server-mockexa .
 ```
 
 The tests of `internal/pdftext` and `cmd/file-parser` need poppler and are
@@ -349,6 +360,13 @@ skipped without it. To run them in the image, without network access:
 
 ```sh
 ./test-file-parser.sh
+```
+
+To check in the production image that no variable changes where queries go, also
+without network access:
+
+```sh
+./test-image.sh
 ```
 
 ## Rules to keep

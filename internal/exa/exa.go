@@ -8,6 +8,8 @@ package exa
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -64,11 +66,16 @@ type Client struct {
 	sleep   func(context.Context, time.Duration) error
 }
 
-// New returns a client for baseURL.
-func New(baseURL, apiKey string) (*Client, error) {
+// New returns a client for baseURL. Only a certificate that leads to roots
+// proves an https server, so https needs them: without, Go would read
+// SSL_CERT_FILE and SSL_CERT_DIR.
+func New(baseURL, apiKey string, roots *x509.CertPool) (*Client, error) {
 	u, err := url.Parse(baseURL)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
 		return nil, errors.New("exa: base URL must be an http or https URL")
+	}
+	if u.Scheme == "https" && roots == nil {
+		return nil, errors.New("exa: no root certificates")
 	}
 	if apiKey == "" {
 		return nil, errors.New("exa: API key is empty")
@@ -77,6 +84,8 @@ func New(baseURL, apiKey string) (*Client, error) {
 	stay := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	transport := func(pingTimeout time.Duration) *http.Transport {
 		t := http.DefaultTransport.(*http.Transport).Clone()
+		t.Proxy = nil // the default reads HTTPS_PROXY and the like
+		t.TLSClientConfig = &tls.Config{RootCAs: roots}
 		t.HTTP2 = &http.HTTP2Config{SendPingTimeout: pingAfter, PingTimeout: pingTimeout}
 		return t
 	}

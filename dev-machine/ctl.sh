@@ -335,7 +335,7 @@ up)
     echo off > .monitor; echo "broker monitor.enable: false"
   else rm -f .monitor; fi
   mkdir -p reports; chmod 777 reports # the client runs as nobody
-  for i in broker tool-server file-parser mockexa tee-tool-client hardhat-contract; do
+  for i in broker tool-server tool-server-mockexa file-parser mockexa tee-tool-client hardhat-contract; do
     docker image inspect --format "$i: {{index .Config.Labels \"source\"}}" $i:dev
   done
   [ -z "$(round)" ] || for i in gateway gateway-main; do

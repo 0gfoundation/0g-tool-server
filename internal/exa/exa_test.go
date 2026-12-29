@@ -2,6 +2,7 @@ package exa
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,7 +23,7 @@ func newTest(t *testing.T, h http.HandlerFunc) (*Client, *[]time.Duration) {
 	t.Helper()
 	srv := httptest.NewServer(h)
 	t.Cleanup(srv.Close)
-	c, err := New(srv.URL+"/", "test-key")
+	c, err := New(srv.URL+"/", "test-key", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,15 +41,29 @@ func wantErr(t *testing.T, err error, want string) {
 
 func TestNew(t *testing.T) {
 	for _, u := range []string{"", "api.exa.ai", "ftp://api.exa.ai", "https://", "http://a b\x7f"} {
-		if _, err := New(u, "k"); err == nil {
+		if _, err := New(u, "k", x509.NewCertPool()); err == nil {
 			t.Errorf("New(%q) succeeded", u)
 		}
 	}
-	if _, err := New("https://api.exa.ai", ""); err == nil {
+	if _, err := New("https://api.exa.ai", "", x509.NewCertPool()); err == nil {
 		t.Error("New without a key succeeded")
 	}
-	if c, err := New("https://api.exa.ai", "k"); err != nil || c.http.Timeout != 5*time.Second {
-		t.Errorf("New = %+v, %v; want a timeout of 5s", c, err)
+	if _, err := New("https://api.exa.ai", "k", nil); err == nil {
+		t.Error("New for https without root certificates succeeded")
+	}
+	roots := x509.NewCertPool()
+	c, err := New("https://api.exa.ai", "k", roots)
+	if err != nil || c.http.Timeout != 5*time.Second {
+		t.Fatalf("New = %+v, %v; want a timeout of 5s", c, err)
+	}
+	for name, client := range map[string]*http.Client{"search": c.http, "contents": c.fetch} {
+		tr := client.Transport.(*http.Transport)
+		if tr.Proxy != nil {
+			t.Errorf("%s: may use a proxy", name)
+		}
+		if tr.TLSClientConfig.RootCAs != roots || tr.TLSClientConfig.InsecureSkipVerify {
+			t.Errorf("%s: does not check certificates against the given roots", name)
+		}
 	}
 }
 
@@ -224,7 +239,7 @@ func TestErrors(t *testing.T) {
 		})
 	}
 
-	c, _ := New("http://127.0.0.1:1/"+marker, "k")
+	c, _ := New("http://127.0.0.1:1/"+marker, "k", nil)
 	_, err := c.Search(context.Background(), marker)
 	wantErr(t, err, "exa: cannot connect")
 

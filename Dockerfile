@@ -3,6 +3,7 @@
 #   docker build --platform linux/amd64 -t tool-server .
 #   docker build --platform linux/amd64 --target file-parser -t file-parser .
 #   docker build --platform linux/amd64 --target mockexa -t mockexa .
+#   docker build --platform linux/amd64 --target tool-server-mockexa -t tool-server-mockexa .
 
 # golang:1.26-alpine (1.26.12)
 FROM --platform=$BUILDPLATFORM golang@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe AS build
@@ -11,6 +12,11 @@ COPY . .
 ARG TARGETOS TARGETARCH
 ENV CGO_ENABLED=0 GOTOOLCHAIN=local
 RUN GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w -buildid=" -o /out/ ./cmd/...
+
+# tool-server for tests, which can be pointed at mockexa. A stage of its own, so
+# that the production image is built without it.
+FROM build AS build-mockexa
+RUN GOOS=$TARGETOS GOARCH=$TARGETARCH go build -tags mockexa -trimpath -ldflags="-s -w -buildid=" -o /out-mockexa/ ./cmd/tool-server
 
 # gcr.io/distroless/static-debian12:nonroot. It has the CA certificates that
 # HTTPS needs, and no shell.
@@ -21,6 +27,10 @@ EXPOSE 8080
 FROM base AS mockexa
 COPY --from=build /out/mockexa /mockexa
 ENTRYPOINT ["/mockexa"]
+
+FROM base AS tool-server-mockexa
+COPY --from=build-mockexa /out-mockexa/tool-server /tool-server
+ENTRYPOINT ["/tool-server"]
 
 # alpine:3.25 (3.25.1). The files it parses are untrusted, so keep poppler up to
 # date. Alpine drops a package once it has a newer one: the build then fails

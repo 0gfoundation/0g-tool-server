@@ -78,7 +78,7 @@ func TestTool(t *testing.T) {
 				io.WriteString(w, c.exaBody)
 			}))
 			defer fake.Close()
-			client, err := exa.New(fake.URL, "secret-key-value")
+			client, err := exa.New(fake.URL, "secret-key-value", nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -135,7 +135,7 @@ func TestLongestInput(t *testing.T) {
 		io.WriteString(w, `{"results":[]}`)
 	}))
 	defer fake.Close()
-	client, _ := exa.New(fake.URL, "k")
+	client, _ := exa.New(fake.URL, "k", nil)
 	body := request(`{"url":"https://a.example/` + strings.Repeat(`\ud83d\ude00`, 2048-18) + `"}`)
 	w := httptest.NewRecorder()
 	server.New(slog.New(slog.NewJSONHandler(io.Discard, nil)), webfetch.New(client)).

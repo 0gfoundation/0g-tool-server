@@ -45,6 +45,7 @@ cp broker/Dockerfile .build/img-broker/; cp client/Dockerfile .build/img-client/
 docker build -q --platform linux/amd64 -t broker:dev --label "source=broker@$BROKER" .build/img-broker
 docker build -q --platform linux/amd64 -t tee-tool-client:dev --label "source=dev-machine@$(git -C .. describe --always --dirty --exclude '*'),protocol@$PROTOCOL" .build/img-client
 docker build -q --platform linux/amd64 -t tool-server:dev --label "source=tool-server@$TOOL" --target tool-server .build/tool
+docker build -q --platform linux/amd64 -t tool-server-mockexa:dev --label "source=tool-server@$TOOL" --target tool-server-mockexa .build/tool
 docker build -q --platform linux/amd64 -t mockexa:dev --label "source=tool-server@$TOOL" --target mockexa .build/tool
 docker build -q --platform linux/amd64 -t file-parser:dev --label "source=tool-server@$TOOL" --target file-parser .build/tool
 docker build -q --platform linux/amd64 -f hardhat/Dockerfile -t hardhat-contract:dev --label "source=contract@$CONTRACT" .build/contract
