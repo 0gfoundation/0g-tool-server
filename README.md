@@ -110,13 +110,22 @@ characters. Refused are:
 - `localhost`, private and other non-public addresses, and names that only
   exist inside a network (`router`, `db.internal`). A public name that resolves
   to a private address is not noticed;
-- a parameter named like a secret (`token=…`, `api_key=…`, `X-Amz-Signature=…`),
+- a parameter named like a secret (`token=…`, `api_key=…`, `otp=…`),
   in the query or the fragment. Without a `=` it is just a word: `#api-key` is
   fine;
+- a parameter `key`, `sid` or `sess`, or one whose name ends in `code`,
+  `ticket`, `session`, `sessionid`, `sessid` or `sessionkey`, unless its value is
+  plain. Plain is words of letters (`AccessDenied`, but not `aBcD…`) and numbers,
+  each of at most 24 characters (`ticket=INFRA-12345`), or at most 10 letters,
+  digits and separators in any mix. For `key` it is words only, 24 characters in
+  all (`key=c-major`). So some secrets are not noticed: a short code sent to a
+  person (`code=123456`), a password made of words (`key=letmein`), random
+  letters all in one case. And some ordinary values are refused, such as
+  `code=US0378331005` and `code=GraphQLError`;
 - a key with a known prefix or the private key of a wallet, anywhere in the
   link; a link that is itself a secret, such as a Slack webhook.
 
-The last two and the user name are also found when escaped, up to 5 times over.
+The last three and the user name are also found when escaped, up to 5 times over.
 
 64 hex digits are fine: links to transactions have them.
 

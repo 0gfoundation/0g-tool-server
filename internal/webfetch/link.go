@@ -192,7 +192,12 @@ func unescape(s string) string {
 func hasSecretParam(link string) bool {
 	parts := strings.FieldsFunc(link, func(r rune) bool { return strings.ContainsRune("?&;#", r) })
 	for _, part := range parts[min(1, len(parts)):] { // the first is not a parameter
-		if name, _, ok := strings.Cut(part, "="); ok && secretName(name) {
+		name, value, ok := strings.Cut(part, "=")
+		if !ok {
+			continue
+		}
+		name = plainName(name)
+		if secretName(name) || maybeSecretName(name) && !ordinaryValue(value, name == "key") {
 			return true
 		}
 	}
@@ -205,20 +210,28 @@ func hasSecretParam(link string) bool {
 // "inputToken" of a token exchange, and "sort_key".
 var (
 	secretNames = map[string]bool{
-		"token": true, "key": true, "sig": true, "sign": true, "auth": true, "authorization": true,
+		"token": true, "sig": true, "sign": true, "auth": true, "authorization": true,
 		"pass": true, "pwd": true, "jwt": true, "bearer": true, "appkey": true,
-		"idtoken": true, "usertoken": true, "logintoken": true, "resettoken": true,
+		"idtoken": true, "usertoken": true, "logintoken": true, "resettoken": true, "otptoken": true,
 	}
 	secretEnds = []string{
 		"accesstoken", "authtoken", "refreshtoken", "sessiontoken", "securitytoken", "bearertoken",
 		"privatetoken", "secrettoken", "csrftoken", "xsrftoken", "verificationtoken", "confirmationtoken", "invitetoken", "bottoken", "apitoken", "githubtoken",
 		"apikey", "apikeyid", "authkey", "accesskey", "accesskeyid", "secretkey", "privatekey", "subscriptionkey",
 		"signature", "secret", "secrets", "password", "passcode", "passwd", "passphrase", "credential", "credentials",
+		"accesscode", "authcode", "authorizationcode", "verificationcode", "otpcode", "codeverifier", "oauthverifier", "otp",
 	}
+	// maybeSecretNames and maybeSecretEnds are as common for something else:
+	// "?code=600519" is a share, "?key=c-major" a scale. Their value decides.
+	maybeSecretNames = map[string]bool{"key": true, "sid": true, "connectsid": true, "sess": true}
+	maybeSecretEnds  = []string{"code", "ticket", "session", "sessionid", "sessionkey", "sessid"}
+	// notCodes end in "code" and hold no secret: a place, a character.
+	notCodes = map[string]bool{"geocode": true, "unicode": true}
 )
 
-func secretName(name string) bool {
-	name = strings.Map(func(r rune) rune {
+// plainName is name in lower case, without its punctuation.
+func plainName(name string) string {
+	return strings.Map(func(r rune) rune {
 		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
 			return r
 		}
@@ -227,6 +240,9 @@ func secretName(name string) bool {
 		}
 		return -1
 	}, name)
+}
+
+func secretName(name string) bool {
 	if secretNames[name] {
 		return true
 	}
@@ -238,4 +254,74 @@ func secretName(name string) bool {
 		}
 	}
 	return false
+}
+
+func maybeSecretName(name string) bool {
+	name = strings.TrimRight(name, "0123456789")
+	if maybeSecretNames[name] {
+		return true
+	}
+	if notCodes[name] {
+		return false
+	}
+	for _, end := range maybeSecretEnds {
+		if strings.HasSuffix(name, end) {
+			return true
+		}
+	}
+	return false
+}
+
+const (
+	maxShortValue = 10
+	maxPlainWord  = 24
+)
+
+// camelCase is words of 3 letters or more written as one ("AccessDenied").
+var camelCase = regexp.MustCompile(`^[A-Za-z][a-z]{2,}(?:[A-Z][a-z]{2,})*$`)
+
+// ordinaryValue reports whether the value of a parameter that maybeSecretName
+// is for is too plain for a credential. Its words must each be letters or a
+// number ("INFRA-12345", "手机") and not too long, unless all of it is short
+// ("B08N5WRWNW"). With wordsOnly, short values get no exception, numbers and
+// camel case are out, and the limit is for the whole value ("c-major").
+//
+// Not told apart from these: a short code sent to a person ("code=123456"), a
+// password made of words, and random letters all in one case.
+func ordinaryValue(value string, wordsOnly bool) bool {
+	for range maxEscapes {
+		value = unescape(value)
+	}
+	n := utf8.RuneCountInString(value)
+	if wordsOnly && n > maxPlainWord {
+		return false
+	}
+	short := n <= maxShortValue && !wordsOnly
+	for _, word := range strings.FieldsFunc(value, func(r rune) bool { return strings.ContainsRune(" +-_.,:/'#♯♭", r) }) {
+		if utf8.RuneCountInString(word) > maxPlainWord {
+			return false
+		}
+		letters, digits, inner := false, false, false
+		for i, r := range word {
+			switch {
+			case r >= '0' && r <= '9':
+				digits = true
+			case unicode.IsLetter(r) || unicode.IsMark(r):
+				letters = true
+				inner = inner || i > 0 && unicode.IsUpper(r)
+			default:
+				return false
+			}
+		}
+		switch {
+		case digits && wordsOnly:
+			return false
+		case short:
+		case letters && digits:
+			return false
+		case inner && word != strings.ToUpper(word) && (wordsOnly || !camelCase.MatchString(word)):
+			return false
+		}
+	}
+	return true
 }
