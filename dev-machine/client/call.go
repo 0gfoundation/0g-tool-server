@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"slices"
 	"time"
@@ -214,4 +215,26 @@ func errorCode(body []byte) string {
 	}
 	_ = json.Unmarshal(body, &e)
 	return e.Error.Code
+}
+
+// appendE2EEMember is msg with `"member":value` added at the end of its
+// `_e2ee` object as raw bytes, so a member it already has is repeated: what a
+// map cannot hold. value must be JSON.
+func appendE2EEMember(msg map[string]json.RawMessage, member, value string) (map[string]json.RawMessage, error) {
+	if !json.Valid([]byte(value)) {
+		return nil, fmt.Errorf("%q is not JSON", value)
+	}
+	raw := bytes.TrimSpace(msg["_e2ee"])
+	if len(raw) < 2 || raw[0] != '{' || raw[len(raw)-1] != '}' {
+		return nil, errors.New("_e2ee is not an object")
+	}
+	name, _ := json.Marshal(member)
+	b := append([]byte(nil), bytes.TrimRight(raw[:len(raw)-1], " \t\r\n")...)
+	if len(b) > 1 {
+		b = append(b, ',')
+	}
+	b = append(append(append(append(b, name...), ':'), value...), '}')
+	out := maps.Clone(msg)
+	out["_e2ee"] = b
+	return out, nil
 }

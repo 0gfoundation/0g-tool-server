@@ -55,12 +55,12 @@ func (c *client) loopLoad(ctx context.Context, n int, duration time.Duration, si
 	}
 	a := ask{stream: true, tools: []string{"0g:web_search"},
 		user: fmt.Sprintf("what is the weather?\nMOCKTOOL 1 web_search {\"query\":\"%s weather\"}", t.kept)}
-	statusOf := func(ans answer, err error) string {
+	statusOf := func(ans loopAnswer, err error) string {
 		status := fmt.Sprint(ans.status)
 		switch {
 		case err != nil:
 			return "error"
-		case ans.status == 200 && (ans.code != "" || !ans.ended || len(ans.entries("web-search")) != 1):
+		case ans.status == 200 && (ans.code != "" || !ans.ended || !oneSearchTraced(ans)):
 			return "200 incomplete"
 		case ans.status != 200 && ans.code != "":
 			status += " " + ans.code
@@ -196,4 +196,13 @@ func padTo(a ask, size int) (ask, error) {
 		return a, fmt.Errorf("loopload: padded the request to %d bytes, not %d", got, size)
 	}
 	return a, nil
+}
+
+// oneSearchTraced reports whether a streamed answer of a loop that ran one
+// search says so as contract 5.7 does: no x_0g_tools, and an x_0g_trace in its
+// place whose billing has that search's fee (20000, routershim's) in
+// web_search_cost. The rest of the sum needs the request alone, which a load
+// does not have: the loop cases check it.
+func oneSearchTraced(a loopAnswer) bool {
+	return !a.listed && a.traceLast && a.trace != nil && a.trace.Billing != nil && a.trace.Billing.WebSearchCost == "20000"
 }

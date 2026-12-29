@@ -127,6 +127,10 @@ func run(ctx context.Context, cmd string, args []string) error {
 	case "crowd":
 		return c.crowd(ctx, *calls, *duration)
 	case "loopload":
+		if err := modelTraces(ctx, true); err != nil {
+			return err
+		}
+		defer modelTraces(context.WithoutCancel(ctx), false)
 		return c.loopLoad(ctx, *calls, *duration, *size)
 	case "wide":
 		return c.wide(ctx, *kind)
@@ -135,6 +139,12 @@ func run(ctx context.Context, cmd string, args []string) error {
 		if err != nil {
 			return err
 		}
+		// The model rounds' traces only while the loop cases run (routershim):
+		// the compare passes need them off.
+		if err := modelTraces(ctx, true); err != nil {
+			return err
+		}
+		defer modelTraces(context.WithoutCancel(ctx), false)
 		t.loop()
 		return t.done()
 	case "search":

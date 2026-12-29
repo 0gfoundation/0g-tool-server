@@ -78,21 +78,32 @@ import (
 //     default;
 //   - route by model or pin: its preview names the one tool broker for any
 //     tool name (the router: 404 model_not_found, 503 no_available_provider),
-//     and a tool run ignores X-0G-Provider-Address;
-//   - turn the broker's 404 unknown_tool into 503 provider_unavailable, as the
-//     router does with supply_line_404_retry on.
+//     and a tool run ignores X-0G-Provider-Address.
 //
-// It is only a SIMULATION of the router in the x_0g_trace it adds to tool runs
-// (a fixed bill of 20000 per unit, no ledger behind it) and in its error texts.
-// It does no billing, circuit breaking or retries. On model calls it sets
-// X-Provider as the router does, but adds no x_0g_trace and none of the
-// router's other headers: the model rounds' x_0g_tools entries carry no
-// request_id or total_cost here, and copying those (contract 5.7) is not tested.
+// It is only a SIMULATION of the router in the x_0g_trace it adds and in its
+// error texts: a tool run's 200 is billed 20000 micro-USD a unit; while
+// POST /shim/model-trace {"on":true} has turned it on, a model call's 200 gets
+// a trace with a request id, the provider and a billing whose input and
+// output costs differ from round to round, where the router puts it on a
+// sealed answer (addModelTrace). Off, the default, model answers pass as the
+// broker gave them, as the compare passes need: a trace with an id of each
+// call's own would differ between main and the new gateway on every sealed
+// case. What it billed is kept in a ledger, which GET /shim/stats reports,
+// for the loop cases to check a loop answer's x_0g_trace against (contract
+// 5.7). There is no account, balance or real
+// charge behind it, and no circuit breaking or retries. On model calls it
+// sets X-Provider as the router does, but none of the router's other headers.
 // The model preview passes on only the request's Content-Type.
 //
+// POST /shim/tamper {"member","value","after"} makes it add "member":value at
+// the end of the _e2ee of the next tool run's 200, before its own check (which
+// refuses it, as the router's would) or after (what the gateway gets from a
+// router that does not check); DELETE takes back one no run took. Only for
+// cases that run one at a time.
+//
 // GET /shim/stats counts model calls and tool runs, with the most tool runs in
-// flight at once since POST /shim/stats: what the loop cases check "no model"
-// and "one at a time" with.
+// flight at once since POST /shim/stats, and the ledger: what the loop cases
+// check "no model", "one at a time" and the loop's x_0g_trace with.
 // It logs no request content: only paths, statuses and timings.
 func routershim(ctx context.Context, listen, mockURL string) error {
 	mock, err := url.Parse(mockURL)
@@ -109,7 +120,8 @@ func routershim(ctx context.Context, listen, mockURL string) error {
 			model.sealed[m] = true
 		}
 	}
-	toModel, err := model.proxy()
+	var bills ledger
+	toModel, err := model.proxy(&bills)
 	if err != nil {
 		return err
 	}
@@ -157,13 +169,37 @@ func routershim(ctx context.Context, listen, mockURL string) error {
 		start := time.Now()
 		st.toolStart()
 		defer st.toolRunning.Add(-1)
-		status := toolRun(w, r, broker, &traces)
+		status := toolRun(w, r, broker, &traces, &st.tampered, &bills)
 		logger.Info("tool run", "status", status, "ms", time.Since(start).Milliseconds())
 	})
-	mux.HandleFunc("GET /shim/stats", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, http.StatusOK, st.read()) })
+	mux.HandleFunc("GET /shim/stats", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, http.StatusOK, st.read(&bills)) })
 	mux.HandleFunc("POST /shim/stats", func(w http.ResponseWriter, r *http.Request) {
 		st.toolPeak.Store(st.toolRunning.Load())
-		writeJSON(w, http.StatusOK, st.read())
+		writeJSON(w, http.StatusOK, st.read(&bills))
+	})
+	mux.HandleFunc("POST /shim/tamper", func(w http.ResponseWriter, r *http.Request) {
+		var tm tamper
+		if json.NewDecoder(io.LimitReader(r.Body, 1<<10)).Decode(&tm) != nil || tm.Member == "" || !json.Valid([]byte(tm.Value)) {
+			http.Error(w, "want {member, value (JSON), after}", http.StatusBadRequest)
+			return
+		}
+		nextTamper.Store(&tm)
+		writeJSON(w, http.StatusOK, st.read(&bills))
+	})
+	mux.HandleFunc("POST /shim/model-trace", func(w http.ResponseWriter, r *http.Request) {
+		var on struct {
+			On *bool `json:"on"`
+		}
+		if json.NewDecoder(io.LimitReader(r.Body, 1<<10)).Decode(&on) != nil || on.On == nil {
+			http.Error(w, "want {on}", http.StatusBadRequest)
+			return
+		}
+		bills.models.Store(*on.On)
+		writeJSON(w, http.StatusOK, st.read(&bills))
+	})
+	mux.HandleFunc("DELETE /shim/tamper", func(w http.ResponseWriter, r *http.Request) {
+		nextTamper.Store(nil)
+		writeJSON(w, http.StatusOK, st.read(&bills))
 	})
 	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		pinned := strings.EqualFold(r.Header.Get("X-0G-Provider-Address"), model.address)
@@ -193,7 +229,7 @@ func routershim(ctx context.Context, listen, mockURL string) error {
 
 // toolRun forwards one sealed tool call to the broker, as the router does, and
 // answers with what the router would. It returns the status it answered.
-func toolRun(w http.ResponseWriter, r *http.Request, broker *http.Client, traces *atomic.Int64) int {
+func toolRun(w http.ResponseWriter, r *http.Request, broker *http.Client, traces, tampered *atomic.Int64, bills *ledger) int {
 	// The router's RequestIDMiddleware: on every answer, refusals included.
 	w.Header().Set("X-Request-ID", fmt.Sprintf("shim-%d", traces.Add(1)))
 	const maxBody = 16 << 20 // the router's toolBodyCap
@@ -240,6 +276,13 @@ func toolRun(w http.ResponseWriter, r *http.Request, broker *http.Client, traces
 		}
 		return relayError(w, resp.StatusCode, out)
 	}
+	tm := nextTamper.Swap(nil)
+	if tm != nil && !tm.After && !unreadable {
+		if out, err = tamperBytes(out, tm); err != nil {
+			unreadable = true
+		}
+		tampered.Add(1)
+	}
 	// A 200 that could not be read, or that the router's VerifyToolResponse
 	// refuses (members counted on the bytes before decoding), is withheld.
 	frame, err := checkReply(env, out)
@@ -253,9 +296,21 @@ func toolRun(w http.ResponseWriter, r *http.Request, broker *http.Client, traces
 	_ = json.Unmarshal(frame["usage"], &usage)
 	trace := map[string]any{"request_id": w.Header().Get("X-Request-ID")}
 	if usage.Units > 0 {
-		trace["billing"] = map[string]string{"currency": "usd", "total_cost": strconv.Itoa(20000 * usage.Units)}
+		cost := 20000 * usage.Units
+		trace["billing"] = map[string]string{"currency": "usd", "total_cost": strconv.Itoa(cost)}
+		tool, _ := wire.ToolName(env)
+		bills.toolBill(tool, int64(usage.Units), int64(cost))
 	}
 	frame["x_0g_trace"], _ = json.Marshal(trace)
+	if tm != nil && tm.After {
+		changed, err := appendE2EEMember(frame, tm.Member, tm.Value)
+		if err != nil {
+			writeToolErr(w, http.StatusBadGateway, "api_error", "invalid_sealed_response")
+			return http.StatusBadGateway
+		}
+		frame = changed
+		tampered.Add(1)
+	}
 	writeJSON(w, http.StatusOK, frame)
 	return http.StatusOK
 }
@@ -525,7 +580,7 @@ func (m modelProvider) preview(w http.ResponseWriter, r *http.Request, raw []byt
 
 // proxy forwards a call pinned to the model broker to its /v1/proxy, as the
 // router does, streaming the answer as it comes.
-func (m modelProvider) proxy() (*httputil.ReverseProxy, error) {
+func (m modelProvider) proxy(bills *ledger) (*httputil.ReverseProxy, error) {
 	target, err := url.Parse(m.url)
 	if err != nil {
 		return nil, err
@@ -538,21 +593,27 @@ func (m modelProvider) proxy() (*httputil.ReverseProxy, error) {
 			pr.Out.Header.Set("Authorization", sessionFor(listedKey, m.address))
 		},
 		// The router names the provider that served the call (inference/handler.go).
-		ModifyResponse: func(resp *http.Response) error { resp.Header.Set("X-Provider", m.address); return nil },
-		FlushInterval:  -1,
-		ErrorLog:       log.New(io.Discard, "", 0),
+		// And it adds its x_0g_trace, here a simulated one (addModelTrace).
+		ModifyResponse: func(resp *http.Response) error {
+			resp.Header.Set("X-Provider", m.address)
+			return addModelTrace(resp, bills, m.address)
+		},
+		FlushInterval: -1,
+		ErrorLog:      log.New(io.Discard, "", 0),
 	}, nil
 }
 
 // shimStats is what GET /shim/stats answers.
 type shimStats struct {
-	modelCalls, toolRuns, toolRunning, toolPeak atomic.Int64
+	modelCalls, toolRuns, toolRunning, toolPeak, tampered atomic.Int64
 }
 
 type shimCounts struct {
-	ModelCalls int64 `json:"model_calls"`
-	ToolRuns   int64 `json:"tool_runs"`
-	ToolPeak   int64 `json:"tool_peak"` // the most tool runs at once since the last POST
+	ModelCalls int64  `json:"model_calls"`
+	ToolRuns   int64  `json:"tool_runs"`
+	ToolPeak   int64  `json:"tool_peak"` // the most tool runs at once since the last POST
+	Tampered   int64  `json:"tampered"`  // 200s changed as POST /shim/tamper asked
+	Billed     billed `json:"billed"`    // the simulated charges (ledger)
 }
 
 func (s *shimStats) toolStart() {
@@ -562,9 +623,24 @@ func (s *shimStats) toolStart() {
 	}
 }
 
-func (s *shimStats) read() shimCounts {
-	return shimCounts{s.modelCalls.Load(), s.toolRuns.Load(), s.toolPeak.Load()}
+func (s *shimStats) read(l *ledger) shimCounts {
+	return shimCounts{s.modelCalls.Load(), s.toolRuns.Load(), s.toolPeak.Load(), s.tampered.Load(), l.read()}
 }
+
+// tamper is a change POST /shim/tamper asks of the next tool run's 200: a
+// member added at the end of its _e2ee, repeating one it has. Before is the
+// broker's answer as the router receives it, so routershim's own check, the
+// router's, refuses it; after is the frame routershim answers with, past that
+// check: what a router that does not check would hand the gateway.
+type tamper struct {
+	Member string `json:"member"`
+	Value  string `json:"value"`
+	After  bool   `json:"after"`
+}
+
+// nextTamper is armed by POST /shim/tamper and taken by the next tool run that
+// gets a 200 from the broker. Only for cases that run one at a time.
+var nextTamper atomic.Pointer[tamper]
 
 type statusRecorder struct {
 	http.ResponseWriter
@@ -576,4 +652,17 @@ func (s *statusRecorder) Flush() {
 	if f, ok := s.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}
+}
+
+// tamperBytes is the broker's 200 with tm's member added to its _e2ee.
+func tamperBytes(out []byte, tm *tamper) ([]byte, error) {
+	var msg map[string]json.RawMessage
+	if err := json.Unmarshal(out, &msg); err != nil {
+		return nil, err
+	}
+	changed, err := appendE2EEMember(msg, tm.Member, tm.Value)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(changed)
 }

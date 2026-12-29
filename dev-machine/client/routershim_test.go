@@ -85,7 +85,7 @@ func shimRun(t *testing.T, req *http.Request, status int, reply []byte) (*httpte
 	defer func() { brokerURL = old }()
 	w := httptest.NewRecorder()
 	var traces atomic.Int64
-	toolRun(w, req, b.Client(), &traces)
+	toolRun(w, req, b.Client(), &traces, new(atomic.Int64), new(ledger))
 	return w, calls.Load()
 }
 
@@ -317,7 +317,7 @@ func TestRoutershimRetryAfterOn429(t *testing.T) {
 	defer func() { brokerURL = old }()
 	w := httptest.NewRecorder()
 	var traces atomic.Int64
-	toolRun(w, httptest.NewRequest("POST", "/v1/tools/run", bytes.NewReader(body)), b.Client(), &traces)
+	toolRun(w, httptest.NewRequest("POST", "/v1/tools/run", bytes.NewReader(body)), b.Client(), &traces, new(atomic.Int64), new(ledger))
 	if w.Code != 429 || w.Header().Get("Retry-After") != "5" {
 		t.Fatalf("status %d, Retry-After %q", w.Code, w.Header().Get("Retry-After"))
 	}
@@ -339,7 +339,7 @@ func shimWith(t *testing.T, body []byte, status int, reply string, headers map[s
 	defer func() { brokerURL = old }()
 	w := httptest.NewRecorder()
 	var traces atomic.Int64
-	toolRun(w, httptest.NewRequest("POST", "/v1/tools/run", bytes.NewReader(body)), b.Client(), &traces)
+	toolRun(w, httptest.NewRequest("POST", "/v1/tools/run", bytes.NewReader(body)), b.Client(), &traces, new(atomic.Int64), new(ledger))
 	return w
 }
 
@@ -431,7 +431,7 @@ func TestRoutershimBrokerUnreachable(t *testing.T) {
 	defer func() { brokerURL = old }()
 	w := httptest.NewRecorder()
 	var traces atomic.Int64
-	toolRun(w, httptest.NewRequest("POST", "/v1/tools/run", bytes.NewReader(sealForShim(t, "web-search").body)), http.DefaultClient, &traces)
+	toolRun(w, httptest.NewRequest("POST", "/v1/tools/run", bytes.NewReader(sealForShim(t, "web-search").body)), http.DefaultClient, &traces, new(atomic.Int64), new(ledger))
 	if typ, code := shimError(t, w); w.Code != 502 || typ != "api_error" || code != "provider_error" {
 		t.Fatalf("status %d type %q code %q", w.Code, typ, code)
 	}
@@ -483,5 +483,146 @@ func TestRoutershimRefusalOrder(t *testing.T) {
 				t.Fatalf("status %d code %q after %d calls", w.Code, code, calls)
 			}
 		})
+	}
+}
+
+// repeats are _e2ee members added after the ones a message has, each list
+// repeating a member (protocol 53065b1: refused whatever the values). A
+// request has no unbound_fields of its own, so for it the list adds two; a
+// reply has [x_0g_trace], after which one [null] is the bypass of the review
+// of #300.
+var repeats = []struct {
+	name           string
+	request, reply [][2]string
+}{
+	{"unbound_fields, the second [null]",
+		[][2]string{{"unbound_fields", `[]`}, {"unbound_fields", `[null]`}}, [][2]string{{"unbound_fields", `[null]`}}},
+	{"ciphertext, the second null", [][2]string{{"ciphertext", `null`}}, [][2]string{{"ciphertext", `null`}}},
+	{"sealed_fields, the second [null]", [][2]string{{"sealed_fields", `[null]`}}, [][2]string{{"sealed_fields", `[null]`}}},
+}
+
+func withRepeat(t *testing.T, msg []byte, members [][2]string) []byte {
+	t.Helper()
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(msg, &m); err != nil {
+		t.Fatal(err)
+	}
+	for _, kv := range members {
+		var err error
+		if m, err = appendE2EEMember(m, kv[0], kv[1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err := json.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(out, []byte(`"`+members[len(members)-1][0]+`":`+members[len(members)-1][1]+`}`)) {
+		t.Fatalf("the member was not added at the end of _e2ee: %.300s", out)
+	}
+	return out
+}
+
+// Like the router on 53065b1: a request whose _e2ee repeats a member fails
+// CheckToolRequest (400 encryption_required, the broker not called), and a 200
+// whose _e2ee repeats one fails MatchToolResponse (502 invalid_sealed_response),
+// each for that reason: on 618ecad the repeated ciphertext is refused too, as
+// missing, and routershim's answers alone would not tell the two apart.
+func TestRoutershimRefusesRepeatedE2EEMembers(t *testing.T) {
+	const why = "more than once"
+	for _, r := range repeats {
+		t.Run(r.name, func(t *testing.T) {
+			c := sealForShim(t, "web-search")
+			reply := c.reply(t, "web-search", 1, "x_0g_trace")
+			badReq := withRepeat(t, c.body, r.request)
+			var req wire.Request
+			if err := json.Unmarshal(badReq, &req); err != nil {
+				t.Fatal(err)
+			}
+			if err := wire.CheckToolRequest(req); err == nil || !strings.Contains(err.Error(), why) {
+				t.Errorf("CheckToolRequest: %v, want %q", err, why)
+			}
+			w, calls := runShim(t, badReq, 200, string(reply))
+			if typ, code := shimError(t, w); w.Code != 400 || code != "encryption_required" || typ != "invalid_request_error" || calls != 0 {
+				t.Errorf("request: status %d %s/%s, broker called %d times", w.Code, typ, code, calls)
+			}
+			badReply := withRepeat(t, reply, r.reply)
+			var env wire.Request
+			var frame wire.Response
+			if json.Unmarshal(c.body, &env) != nil || json.Unmarshal(badReply, &frame) != nil {
+				t.Fatal("decode")
+			}
+			if err := wire.MatchToolResponse(env, frame); err == nil || !strings.Contains(err.Error(), why) {
+				t.Errorf("MatchToolResponse: %v, want %q", err, why)
+			}
+			w, calls = shimRun(t, httptest.NewRequest("POST", "/v1/tools/run", bytes.NewReader(c.body)), 200, badReply)
+			if typ, code := shimError(t, w); w.Code != 502 || code != "invalid_sealed_response" || typ != "api_error" || calls != 1 {
+				t.Errorf("reply: status %d %s/%s, broker called %d times", w.Code, typ, code, calls)
+			}
+		})
+	}
+}
+
+// POST /shim/tamper's change: before the check, the 200 is withheld as the
+// router would; after it, the frame goes out with the member repeated; and
+// either way only the next run is changed.
+func TestRoutershimTamper(t *testing.T) {
+	defer nextTamper.Store(nil)
+	for _, after := range []bool{false, true} {
+		c := sealForShim(t, "web-search")
+		reply := c.reply(t, "web-search", 1, "x_0g_trace")
+		nextTamper.Store(&tamper{Member: "ciphertext", Value: "null", After: after})
+		var tampered atomic.Int64
+		run := func() *httptest.ResponseRecorder {
+			b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(reply) }))
+			defer b.Close()
+			old := brokerURL
+			brokerURL = b.URL
+			defer func() { brokerURL = old }()
+			w := httptest.NewRecorder()
+			var traces atomic.Int64
+			toolRun(w, httptest.NewRequest("POST", "/v1/tools/run", bytes.NewReader(c.body)), b.Client(), &traces, &tampered, new(ledger))
+			return w
+		}
+		w := run()
+		if tampered.Load() != 1 {
+			t.Fatalf("after %v: tampered %d", after, tampered.Load())
+		}
+		if !after {
+			if _, code := shimError(t, w); w.Code != 502 || code != "invalid_sealed_response" {
+				t.Errorf("before: status %d %s", w.Code, code)
+			}
+		} else {
+			var frame map[string]json.RawMessage
+			if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &frame) != nil || !bytes.HasSuffix(frame["_e2ee"], []byte(`,"ciphertext":null}`)) {
+				t.Errorf("after: status %d, _e2ee %.200s", w.Code, frame["_e2ee"])
+			}
+			if frame["x_0g_trace"] == nil {
+				t.Error("after: no trace")
+			}
+		}
+		if w := run(); w.Code != 200 || tampered.Load() != 1 {
+			t.Errorf("after %v: the next run: status %d, tampered %d", after, w.Code, tampered.Load())
+		}
+	}
+}
+
+func TestAppendE2EEMember(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{`{"v":1}`, `{"v":1,"v":2}`},
+		{` { } `, `{"v":2}`},
+	} {
+		got, err := appendE2EEMember(map[string]json.RawMessage{"_e2ee": json.RawMessage(tc.in)}, "v", "2")
+		if err != nil || string(got["_e2ee"]) != tc.want {
+			t.Errorf("%s: %s, %v", tc.in, got["_e2ee"], err)
+		}
+	}
+	for _, in := range []string{`[]`, `null`, ``, `"x"`} {
+		if _, err := appendE2EEMember(map[string]json.RawMessage{"_e2ee": json.RawMessage(in)}, "v", "2"); err == nil {
+			t.Errorf("%q: no error", in)
+		}
+	}
+	if _, err := appendE2EEMember(map[string]json.RawMessage{"_e2ee": json.RawMessage(`{}`)}, "v", "{"); err == nil {
+		t.Error("value not JSON: no error")
 	}
 }
