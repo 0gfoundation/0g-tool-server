@@ -12,3 +12,7 @@
 /reports/
 /client/client
 /broker/.config.gateway.yaml
+/broker/.config.monitor-off.yaml
+/broker/nginx.tool.conf
+/.monitor
+/.alltools

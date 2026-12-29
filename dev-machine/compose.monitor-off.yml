@@ -1,0 +1,7 @@
+# ./ctl.sh up mock monitor-off: the tool broker with monitor.enable false (ctl.sh
+# writes broker/.config.monitor-off.yaml from config.yaml), to check that it
+# attributes its answers (ZG-Failure-Source) the same without monitoring.
+services:
+  broker:
+    volumes:
+      - ./broker/.config.monitor-off.yaml:/etc/broker/config.yaml:ro

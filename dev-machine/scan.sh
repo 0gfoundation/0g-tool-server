@@ -59,8 +59,9 @@ services="hardhat mysql tool-server file-parser broker"
 [ "$exa" = real ] || services="$services mockexa"
 [ -z "$(round)" ] || services="$services mysql-model broker-model mockupstream routershim gateway-main gateway-main-star gateway-off gateway-star gateway-search"
 ! alltools || services="$services gateway-new"
+[ -z "$(dc --profile nginx ps -aq nginx-tool 2>/dev/null)" ] || services="$services nginx-tool"
 for svc in $services; do
-  id=$(dc ps -aq "$svc")
+  id=$(dc --profile nginx ps -aq "$svc")
   [ -n "$id" ] || { fail "$svc has no container"; continue; }
   docker logs "$id" > "$src" 2>&1 || { fail "cannot read the log of $svc"; continue; }
   case $svc in
@@ -73,6 +74,7 @@ for svc in $services; do
     tool-server) word='"tool run"' ;;
     broker) word="Whitelist: enabled" ;;
     file-parser) word="file-parser listening" ;;
+    nginx-tool) word="ready for start up" ;;
     mockexa) # logs nothing at all, by design: there is nothing to search
       [ ! -s "$src" ] || fail "mockexa wrote a log"
       printf '%-28s not searched: empty by design (checked)\n' "log $svc"

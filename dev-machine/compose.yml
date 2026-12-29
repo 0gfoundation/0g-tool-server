@@ -71,8 +71,15 @@ services:
       # The Go soft memory limit, such as 700MiB: BROKER_GOMEMLIMIT=700MiB ./ctl.sh up,
       # which ctl.sh keeps for the commands after it.
       GOMEMLIMIT: ${BROKER_GOMEMLIMIT:-off}
+    # The broker writes the tool usage it has summed (up to 5 s of it) on the way
+    # out; docker's default 10 s would kill it while it waits on MySQL.
+    stop_grace_period: 40s
     volumes:
       - ./broker/config.yaml:/etc/broker/config.yaml:ro
+    # The name nginx.tool.conf's upstream has (nginx-tool below).
+    networks:
+      default:
+        aliases: [0g-serving-provider-broker]
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3080/v1/e2ee/pubkey"]
       interval: 5s
@@ -84,6 +91,34 @@ services:
       tool-server: {condition: service_started}
       file-parser: {condition: service_started}
 
+  # The broker's own example nginx for a tool service, as a provider would put it
+  # in front (build.sh takes it from the broker commit). Only ctl.sh edge-nginx
+  # starts it (profile nginx) and calls it; no port is published.
+  nginx-tool:
+    profiles: [nginx]
+    image: nginx:1.27-alpine
+    networks: [default, outside]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/v1/tools"]
+      interval: 2s
+      retries: 15
+    platform: linux/amd64
+    volumes:
+      - ./broker/nginx.tool.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      broker: {condition: service_healthy}
+
+  # A client on a network nginx.tool.conf treats as outside (not 172.16.0.0/12),
+  # which can reach nginx-tool only (ctl.sh edge-nginx).
+  client-outside:
+    image: tee-tool-client:dev
+    platform: linux/amd64
+    profiles: [nginx]
+    networks: [outside]
+    environment:
+      TEE: ${TEE:?set by ctl.sh}
+      EXA: ${EXA:?set by ctl.sh}
+
   client:
     image: tee-tool-client:dev
     platform: linux/amd64
@@ -93,6 +128,14 @@ services:
       EXA: ${EXA:?set by ctl.sh}
     volumes:
       - ./reports:/reports
+
+networks:
+  default:
+  outside:
+    ipam:
+      # Fixed, so the conf's 172.16.0.0/12 cannot contain it; a Docker network
+      # already using it fails at up, loudly.
+      config: [{subnet: 10.250.0.0/24}]
 
 volumes:
   mysql-data:

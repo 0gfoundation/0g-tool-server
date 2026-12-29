@@ -9,7 +9,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 : "${BROKER_REPO:?clone of 0g-serving-broker}" "${PROTOCOL_REPO:?clone of 0g-pc-e2ee}" "${CONTRACT_REPO:?clone of 0g-serving-contract}"
-BROKER=${BROKER:-9ee93c22} PROTOCOL=53065b1 TOOL=$(git -C .. rev-parse --short "${TOOL:-HEAD}")
+BROKER=${BROKER:-9b58f3a7} PROTOCOL=53065b1 TOOL=$(git -C .. rev-parse --short "${TOOL:-HEAD}")
 GATEWAY=${GATEWAY:-} GATEWAY_BASE=${GATEWAY_BASE:-53065b1}
 # No default: the gateway under test turns the tools on by name (tool:web_search).
 [ -z "${GATEWAY_REPO:-}" ] || [ -n "$GATEWAY" ] || { echo "GATEWAY: the gateway commit under test" >&2; exit 1; }
@@ -24,6 +24,13 @@ echo "contract at $CONTRACT, as broker $BROKER pins it"
 rm -rf .build && mkdir -p .build/broker .build/pc .build/contract .build/tool .build/img-broker .build/img-client
 git -C "$CONTRACT_REPO" archive $CONTRACT | tar -x -C .build/contract
 git -C "$BROKER_REPO" archive $BROKER api | tar -x -C .build/broker
+# The broker's example nginx for a tool service, at the same commit (compose.yml
+# nginx-tool, for ctl.sh edge-nginx only). Brokers before 72f1d720 have none.
+if [ -f .build/broker/api/inference/integration/provider/nginx.tool.conf ]; then
+  cp .build/broker/api/inference/integration/provider/nginx.tool.conf broker/nginx.tool.conf
+else
+  rm -f broker/nginx.tool.conf; echo "broker $BROKER has no nginx.tool.conf: edge-nginx will not run"
+fi
 git -C "$PROTOCOL_REPO" archive $PROTOCOL protocol client | tar -x -C .build/pc
 git -C .. archive $TOOL | tar -x -C .build/tool
 
@@ -43,6 +50,7 @@ docker build -q --platform linux/amd64 -t file-parser:dev --label "source=tool-s
 docker build -q --platform linux/amd64 -f hardhat/Dockerfile -t hardhat-contract:dev --label "source=contract@$CONTRACT" .build/contract
 # By platform: a Mac would otherwise only have the arm64 one, which the machine cannot run.
 docker pull -q --platform linux/amd64 mysql:8.0
+docker pull -q --platform linux/amd64 nginx:1.27-alpine
 
 [ -n "${GATEWAY_REPO:-}" ] || exit 0
 echo "gateway at $GATEWAY, main at $GATEWAY_BASE"
