@@ -12,16 +12,19 @@ wallet keys are hardhat's published ones, and nothing touches a real chain.
 
 ## Build
 
-The broker, the 0G PC protocol and the contract come out of their repositories
-at the commits pinned in `build.sh`; tool-server is the commit checked out here.
+The broker and the 0G PC protocol come out of their repositories at the
+commits pinned in `build.sh`, the contract at the commit the broker pins as its
+submodule; tool-server is the commit checked out here.
 Uncommitted changes to it are not built; the client and the Dockerfiles here are
 used as they are, and the client compiles `internal/pdfgen` from this checkout. It needs Go 1.27 (or an older Go allowed to
 download it) and a Docker whose `docker save` has `--platform`; the stack needs
 Compose 2.24 and, on its first start, the internet for the Solidity compiler.
 
-Until they are merged, the pinned commits are only on the branches of
-0g-serving-broker #819 and the 0g-pc-e2ee tool `tool` field branch. Pin the
-merged commits afterwards.
+The protocol is pinned at 53065b1, on 0g-pc-e2ee's main, and the broker at
+9ee93c22, which pins the same protocol. The broker builds with the protocol it
+pins itself: one that pins an earlier protocol fails `accept`'s three cases of a
+repeated `_e2ee` member. Until #819 is merged, the broker's commit is only on its
+branch: pin the merged commit afterwards.
 
 CI does not build `client/`, whose dependencies are private: build it here after
 changing it.
@@ -116,8 +119,13 @@ would hold many times their size. The time of `sealed_fields` is only reported:
 refusing it takes time in step with the number of names, a known issue
 (contract 3.2), and it can be over the limit; its memory is still checked. `accept` checks the exact refusals at the
 boundary (16384 members: refused for the size; 16385, also with one name
-repeated: for the count) and that a body that is not an object is still
-`encryption_required` past the count. Not covered: the same refusals from a broker
+repeated: for the count), that a body that is not an object is still
+`encryption_required` past the count, and that an `_e2ee` repeating a member
+(`unbound_fields` with a second `[null]`, `ciphertext` with a second `null`,
+`sealed_fields` with a second `[null]`) is refused before anything is opened,
+for that reason (protocol 53065b1). A broker on an earlier protocol runs the
+request with the repeated ciphertext, and refuses the other two only because
+they no longer open. Not covered: the same refusals from a broker
 that has no key (this stack's always has one), and a tool server's own
 `unknown_tool` through the broker (502 `tool_backend_failed`): the tool server
 here serves every tool the broker can name. Nor tool-server's own wait for a
@@ -137,8 +145,11 @@ round with the gateway. It answers route previews for tools with this broker,
 forwards tool calls to it and checks the replies as the router does, sends the
 sealed model's calls to the model broker, and passes everything else to
 mockupstream. What it simulates is listed in `client/routershim.go`: the trace
-and bill on tool runs, the error texts; on model calls it adds no trace, so the
-model rounds' `x_0g_tools` entries carry no cost. It refuses to run with the
+and bill on tool runs and, while `client loop` or `client loopload` runs, on
+the model broker's answers (a different price each round, where the router
+puts it on a sealed answer, booked in a ledger that `GET /shim/stats`
+reports; off otherwise, so that the compare passes see the broker's answers
+as they are), the error texts. It refuses to run with the
 real Exa, whose calls it would not count. Its refusals before the broker, its mapping of
 the broker's errors and its check of a 200 (with frames sealed in the test)
 have unit tests: `go test ./...` in `client/`, after `./build.sh` has put the
@@ -257,7 +268,20 @@ at a time, the cache, a damaged file, the broker's file places full), in chat
 and messages, streamed and not; the pages and PDFs only with `all` (otherwise
 `SKIP`). It reads routershim's counts (`GET /shim/stats`) to check that no
 model was called and that parses did not overlap; the search cases are the
-control that it counts model calls and tool runs at all. `gwload` spreads the
+control that it counts model calls and tool runs at all. Every good answer
+must carry no `x_0g_tools` and one `x_0g_trace` (contract 5.7; gateway #309 on):
+at the top level, in a chat stream's last chunk before `[DONE]` with no
+`choices`, in a messages stream's `message_delta`; naming the last model
+round's request id and a provider; and whose `billing` is the sum of what
+routershim billed meanwhile, the searches' fee in `input_cost` and
+`total_cost` and in `web_search_cost`. A gateway that still lists
+`x_0g_tools` fails every loop case. `gwload` checks of each 200 only the
+trace's place and its search fee. For a search answer
+whose `_e2ee` repeats one of the three members above, routershim changes the
+broker's 200 (`POST /shim/tamper`): past its own check, the gateway must end
+the request with 502 `invalid_sealed_response` and `X-Should-Retry: false`;
+before it, routershim withholds the answer as the router does and the model
+must be told the call failed; the results reach the model in neither. `gwload` spreads the
 loops over made-up API keys, no more per key than the per-caller cap, and
 checks that every loop succeeds up to the gateway's tool-loop cap, that past it
 exactly the cap succeed when started at once and the excess gets
@@ -266,7 +290,9 @@ below the gateway's, it first starts the per-caller cap plus 4 (at most the
 gateway's cap) from one key at once: exactly the per-caller cap succeed, the
 rest get `429 tool_loop_caller_limit` with Retry-After.
 
-Not covered here: `sent_query`/`redactions` and citations in `x_0g_tools`,
+Not covered here: the billing a loop's `x_0g_trace` leaves out (a cost not
+known, two currencies), the trace of a failed loop, the trace beside the usage
+when a chat stream asks for `include_usage`, `sent_query`/`redactions`,
 `X-Should-Retry` after billed calls, the round cap and the last round without
 tools, dropping the caller's calls beside a server tool's, the query length
 limit, files over 7 MiB, text files and other types, `file_id`, the file count
@@ -275,8 +301,8 @@ verified, `web_search` and `web_fetch` listed together where only Web Search is
 on, a search beside a file in `/v1/messages` or with `preferred` transit, the `openrouter:` spellings
 other than `openrouter:web_fetch` where only Web Search is on, `n` other than 1
 (400 `invalid_n`), the loop's time limits (504 `tool_loop_timeout`), 502
-`invalid_sealed_response` for a tool 200 that fails the checks, a tool failure
-handed to the model as an error result, 503 `pinned_provider_unavailable`,
+`invalid_sealed_response` for a tool 200 that fails other checks than a
+repeated `_e2ee` member, 503 `pinned_provider_unavailable`,
 `0g/auto` with files, `preferred` transit, URL normalization, and links found
 in fetched pages. Where routershim falls short of the router (large bodies at
 once, the signature check, provider health) is listed in

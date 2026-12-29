@@ -110,25 +110,30 @@ func (a ask) path() string {
 	return "/v1/chat/completions"
 }
 
-// toolEntry is one line of x_0g_tools.
-type toolEntry struct {
-	Tool      string `json:"tool"`
-	Round     int    `json:"round"`
-	Units     int    `json:"units"`
+// loopTrace is a loop answer's x_0g_trace (contract 5.7): the request's own,
+// what all of its calls cost.
+type loopTrace struct {
 	RequestID string `json:"request_id"`
-	TotalCost string `json:"total_cost"`
-	Currency  string `json:"currency"` // contract 5.7: on every entry with total_cost
+	Provider  string `json:"provider"`
+	Billing   *struct {
+		InputCost     string `json:"input_cost"`
+		OutputCost    string `json:"output_cost"`
+		TotalCost     string `json:"total_cost"`
+		WebSearchCost string `json:"web_search_cost"`
+		Currency      string `json:"currency"`
+	} `json:"billing"`
 }
 
-// answer is the gateway's reply, read whole.
-type answer struct {
+// loopAnswer is the gateway's reply, read whole.
+type loopAnswer struct {
 	status    int
 	header    http.Header
 	text      string // what the model wrote
-	tools     []toolEntry
+	trace     *loopTrace
+	listed    bool     // an x_0g_tools anywhere, which the gateway no longer writes
 	comments  []string // SSE comment lines
 	ended     bool     // [DONE] or message_stop
-	toolsLast bool     // x_0g_tools came just before the end
+	traceLast bool     // x_0g_trace came in the frame the contract puts it in, just before the end
 	code      string   // error code of a refusal
 	firstByte time.Duration
 	firstText time.Duration // first content
@@ -136,15 +141,17 @@ type answer struct {
 	// modelCalls and toolRuns are set by sendCounted: routershim's counts
 	// meanwhile.
 	modelCalls, toolRuns int
+	tampered             int    // answers routershim changed (POST /shim/tamper)
+	billed               billed // what routershim billed meanwhile
 }
 
 // sendCounted is sendAsk, with routershim's counts of model calls and tool
 // runs while it ran. Only for cases that run one at a time: the counts are
 // routershim's, over every gateway.
-func sendCounted(t *suite, a ask) (answer, error) {
+func sendCounted(t *suite, a ask) (loopAnswer, error) {
 	before, err := shimStatsOf(t.ctx, false)
 	if err != nil {
-		return answer{}, err
+		return loopAnswer{}, err
 	}
 	ans, err := sendAsk(t, a)
 	if err != nil {
@@ -155,17 +162,9 @@ func sendCounted(t *suite, a ask) (answer, error) {
 		return ans, err
 	}
 	ans.modelCalls, ans.toolRuns = int(after.ModelCalls-before.ModelCalls), int(after.ToolRuns-before.ToolRuns)
+	ans.tampered = int(after.Tampered - before.Tampered)
+	ans.billed = after.Billed.since(before.Billed)
 	return ans, nil
-}
-
-func (a answer) entries(tool string) []toolEntry {
-	var out []toolEntry
-	for _, e := range a.tools {
-		if e.Tool == tool {
-			out = append(out, e)
-		}
-	}
-	return out
 }
 
 var loopHTTP = &http.Client{Timeout: 3 * time.Minute}
@@ -195,6 +194,49 @@ func shimStatsOf(ctx context.Context, reset bool) (shimCounts, error) {
 	return c, json.NewDecoder(resp.Body).Decode(&c)
 }
 
+// armTamper asks routershim to change the next tool run's 200 as tm says; an
+// empty tm takes back a change no run took.
+func armTamper(ctx context.Context, tm tamper) error {
+	body, _ := json.Marshal(tm)
+	method := "POST"
+	if tm.Member == "" {
+		method = "DELETE"
+		body = nil
+	}
+	req, err := http.NewRequestWithContext(ctx, method, shimURL+"/shim/tamper", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	resp, err := loopHTTP.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("routershim tamper: status %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// modelTraces turns routershim's traces on the model rounds on or off
+// (POST /shim/model-trace).
+func modelTraces(ctx context.Context, on bool) error {
+	body, _ := json.Marshal(map[string]bool{"on": on})
+	req, err := http.NewRequestWithContext(ctx, "POST", shimURL+"/shim/model-trace", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	resp, err := loopHTTP.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return fmt.Errorf("routershim model-trace: status %d", resp.StatusCode)
+	}
+	return nil
+}
+
 // noModel runs f and checks that routershim saw no model call meanwhile.
 func noModel(ctx context.Context, f func() error) error {
 	before, err := shimStatsOf(ctx, false)
@@ -216,14 +258,14 @@ func noModel(ctx context.Context, f func() error) error {
 
 // refusedToModel checks that the model was given an error as a tool result,
 // as mockupstream shows the results it saw.
-func refusedToModel(a answer) error {
+func refusedToModel(a loopAnswer) error {
 	if !strings.Contains(a.text, "[result] Error:") {
 		return errors.New("the model was not told the call was refused")
 	}
 	return nil
 }
 
-func sendAsk(t *suite, a ask) (answer, error) {
+func sendAsk(t *suite, a ask) (loopAnswer, error) {
 	gw := gatewayURL
 	if a.gateway != "" {
 		gw = a.gateway
@@ -234,7 +276,7 @@ func sendAsk(t *suite, a ask) (answer, error) {
 	}
 	req, err := http.NewRequestWithContext(t.ctx, "POST", gw+a.path(), bytes.NewReader(body))
 	if err != nil {
-		return answer{}, err
+		return loopAnswer{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer sk-devmachine-loop"+a.caller) // made up: routershim replaces it
@@ -244,10 +286,10 @@ func sendAsk(t *suite, a ask) (answer, error) {
 	start := time.Now()
 	resp, err := loopHTTP.Do(req)
 	if err != nil {
-		return answer{}, err
+		return loopAnswer{}, err
 	}
 	defer resp.Body.Close()
-	ans := answer{status: resp.StatusCode, header: resp.Header, firstByte: time.Since(start)}
+	ans := loopAnswer{status: resp.StatusCode, header: resp.Header, firstByte: time.Since(start)}
 	if !a.stream || resp.StatusCode != 200 || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
 		body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 		ans.took = time.Since(start)
@@ -264,19 +306,20 @@ func sendAsk(t *suite, a ask) (answer, error) {
 	return ans, err
 }
 
-func (ans *answer) readJSON(body []byte, anthropic bool) error {
+func (ans *loopAnswer) readJSON(body []byte, anthropic bool) error {
 	var r struct {
 		Choices []struct {
 			Message struct{ Content string } `json:"message"`
 		} `json:"choices"`
 		Content []struct{ Type, Text string } `json:"content"`
-		Tools   []toolEntry                   `json:"x_0g_tools"`
+		Tools   json.RawMessage               `json:"x_0g_tools"`
+		Trace   *loopTrace                    `json:"x_0g_trace"`
 		Error   struct{ Code string }         `json:"error"`
 	}
 	if err := json.Unmarshal(body, &r); err != nil {
 		return fmt.Errorf("status %d, not JSON", ans.status)
 	}
-	ans.tools, ans.code = r.Tools, r.Error.Code
+	ans.trace, ans.listed, ans.code = r.Trace, r.Tools != nil, r.Error.Code
 	if anthropic {
 		for _, c := range r.Content {
 			ans.text += c.Text
@@ -287,7 +330,7 @@ func (ans *answer) readJSON(body []byte, anthropic bool) error {
 	return nil
 }
 
-func (ans *answer) readSSE(body io.Reader, anthropic bool, start time.Time) error {
+func (ans *loopAnswer) readSSE(body io.Reader, anthropic bool, start time.Time) error {
 	sc := bufio.NewScanner(body)
 	sc.Buffer(make([]byte, 64<<10), 16<<20)
 	last := "" // the kind of the last data frame
@@ -302,7 +345,7 @@ func (ans *answer) readSSE(body io.Reader, anthropic bool, start time.Time) erro
 		}
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if data == "[DONE]" {
-			ans.ended, ans.toolsLast = true, last == "tools"
+			ans.ended, ans.traceLast = true, last == "trace"
 			break
 		}
 		var f struct {
@@ -311,20 +354,31 @@ func (ans *answer) readSSE(body io.Reader, anthropic bool, start time.Time) erro
 				Delta struct{ Content string } `json:"delta"`
 			} `json:"choices"`
 			Delta struct{ Type, Text string } `json:"delta"`
-			Tools []toolEntry                 `json:"x_0g_tools"`
+			Tools json.RawMessage             `json:"x_0g_tools"`
+			Trace *loopTrace                  `json:"x_0g_trace"`
 			Error *struct{ Code string }      `json:"error"`
 		}
 		if json.Unmarshal([]byte(data), &f) != nil {
 			return errors.New("a frame is not JSON")
 		}
+		if f.Tools != nil {
+			ans.listed = true
+		}
+		if f.Trace != nil {
+			if ans.trace != nil {
+				return errors.New("x_0g_trace in more than one frame")
+			}
+			ans.trace = f.Trace
+		}
 		text := ""
 		switch {
 		case f.Error != nil:
 			ans.code, last = f.Error.Code, "error"
-		case f.Tools != nil:
-			ans.tools, last = f.Tools, "tools"
+		// 5.7: chat in a chunk with no choices, messages in message_delta.
+		case f.Trace != nil && (anthropic && f.Type == "message_delta" || !anthropic && f.Choices != nil && len(f.Choices) == 0):
+			last = "trace"
 		case anthropic && f.Type == "message_stop":
-			ans.ended, ans.toolsLast = true, last == "tools"
+			ans.ended, ans.traceLast = true, last == "trace"
 		case anthropic && f.Type == "content_block_delta":
 			text, last = f.Delta.Text, "text"
 		case !anthropic && len(f.Choices) > 0:
@@ -352,7 +406,7 @@ func (t *suite) loop() {
 	filename := t.personal + ".pdf"
 
 	// expect checks what every good loop answer has.
-	expect := func(a answer, stream bool, tools map[string]int) error {
+	expect := func(a loopAnswer, stream bool, tools map[string]int) error {
 		if a.status != 200 {
 			return fmt.Errorf("status %d, code %q", a.status, a.code)
 		}
@@ -365,34 +419,10 @@ func (t *suite) loop() {
 				return fmt.Errorf("the answer has %s", h)
 			}
 		}
-		if stream && (!a.ended || !a.toolsLast) {
-			return fmt.Errorf("stream: ended %v, x_0g_tools just before the end %v", a.ended, a.toolsLast)
+		if stream && (!a.ended || !a.traceLast) {
+			return fmt.Errorf("stream: ended %v, x_0g_trace in its place just before the end %v", a.ended, a.traceLast)
 		}
-		got := map[string]int{}
-		for _, e := range a.tools {
-			if e.Tool == "model" {
-				continue
-			}
-			got[e.Tool]++
-			// What routershim bills: 20000 micro-USD a unit (simulated).
-			// Files are parsed before the first round: round 0.
-			if e.Units < 1 || e.TotalCost != fmt.Sprint(20000*e.Units) || e.Currency != "usd" || e.RequestID == "" || e.Round < 0 || (e.Tool == "file-parse") != (e.Round == 0) {
-				return fmt.Errorf("x_0g_tools: %+v", e)
-			}
-		}
-		for tool, n := range tools {
-			if got[tool] != n {
-				return fmt.Errorf("x_0g_tools has %d %s, want %d (%v)", got[tool], tool, n, a.tools)
-			}
-			delete(got, tool)
-		}
-		if len(got) > 0 {
-			return fmt.Errorf("x_0g_tools has more: %v", got)
-		}
-		if len(a.entries("model")) == 0 {
-			return errors.New("x_0g_tools lists no model round")
-		}
-		return nil
+		return billedAsTraced(a, tools)
 	}
 	// exa checks how many searches and pages reached mockexa.
 	exa := func(searches, pages int, want string) error {
@@ -426,7 +456,7 @@ func (t *suite) loop() {
 				if err != nil {
 					return err
 				}
-				a, err := sendAsk(t, ask{anthropic: anthropic, stream: stream, tools: []string{"0g:web_search"}, user: "what is the weather?\n" + searchLine})
+				a, err := sendCounted(t, ask{anthropic: anthropic, stream: stream, tools: []string{"0g:web_search"}, user: "what is the weather?\n" + searchLine})
 				if err != nil {
 					return err
 				}
@@ -458,7 +488,7 @@ func (t *suite) loop() {
 			})
 			t.withAll("loop: a page the user gave ("+kind+")", func() error {
 				t.runs++
-				a, err := sendAsk(t, ask{anthropic: anthropic, stream: stream, tools: []string{"0g:web_fetch"}, user: "read " + page + "\n" + fetchLine})
+				a, err := sendCounted(t, ask{anthropic: anthropic, stream: stream, tools: []string{"0g:web_fetch"}, user: "read " + page + "\n" + fetchLine})
 				if err != nil {
 					return err
 				}
@@ -479,7 +509,7 @@ func (t *suite) loop() {
 			// the system message, as the user's links would also be allowed.
 			t.withAll("loop: a page a search found ("+kind+")", func() error {
 				t.runs += 2
-				a, err := sendAsk(t, ask{anthropic: anthropic, stream: stream, tools: []string{"0g:web_search", "0g:web_fetch"},
+				a, err := sendCounted(t, ask{anthropic: anthropic, stream: stream, tools: []string{"0g:web_search", "0g:web_fetch"},
 					system: "MOCKTOOL 2 web_fetch {\"url\":\"https://example.com/1\"}", user: "look it up\n" + searchLine})
 				if err != nil {
 					return err
@@ -564,11 +594,68 @@ func (t *suite) loop() {
 		}
 		return exa(1, 0, t.kept)
 	})
+	// A tool answer whose _e2ee repeats a member (protocol 53065b1, §7.8). The
+	// search runs and is charged either way; routershim changes its 200 (POST
+	// /shim/tamper). After routershim's check, as from a router that does not
+	// check: the gateway must not use it, and ends the request with 502
+	// invalid_sealed_response (E14, not to be retried). Before it: the router's
+	// own check withholds it (502 invalid_sealed_response), and the gateway
+	// tells the model the call failed. Only one tool run each: routershim
+	// names one tool provider, so the gateway has no other to fall back on
+	// after the router's 502 (it would, with another candidate, untampered).
+	// routershim answers the same on 618ecad for a repeated ciphertext (refused
+	// as missing); its unit tests check the reason. On the gateway it depends:
+	// run these against a build before 53065b1 to see which it lets through.
+	for _, r := range []struct {
+		name    string
+		members [][2]string
+	}{
+		{"unbound_fields, the second [null]", [][2]string{{"unbound_fields", `[null]`}}},
+		{"ciphertext, the second null", [][2]string{{"ciphertext", `null`}}},
+		{"sealed_fields, the second [null]", [][2]string{{"sealed_fields", `[null]`}}},
+	} {
+		if len(r.members) != 1 {
+			panic("one member per case: routershim adds one")
+		}
+		for _, after := range []bool{true, false} {
+			where := map[bool]string{true: "past the router: 502 invalid_sealed_response", false: "at the router: the model told"}[after]
+			t.test("loop: a search answer whose _e2ee repeats "+r.name+", "+where, func() error {
+				t.runs++
+				if err := armTamper(t.ctx, tamper{Member: r.members[0][0], Value: r.members[0][1], After: after}); err != nil {
+					return err
+				}
+				defer func() { _ = armTamper(context.WithoutCancel(t.ctx), tamper{}) }()
+				a, err := sendCounted(t, ask{tools: []string{"0g:web_search"}, user: "what is the weather?\n" + searchLine})
+				if err != nil {
+					return err
+				}
+				if a.tampered != 1 || a.toolRuns != 1 {
+					return fmt.Errorf("routershim changed %d answers in %d tool runs, want 1 and 1", a.tampered, a.toolRuns)
+				}
+				if strings.Contains(a.text, "https://example.com/1") {
+					return errors.New("the search results reached the model")
+				}
+				if after {
+					if a.status != 502 || a.code != "invalid_sealed_response" || a.header.Get("X-Should-Retry") != "false" {
+						return fmt.Errorf("status %d, code %q, X-Should-Retry %q", a.status, a.code, a.header.Get("X-Should-Retry"))
+					}
+				} else {
+					if a.status != 200 {
+						return fmt.Errorf("status %d, code %q", a.status, a.code)
+					}
+					if err := refusedToModel(a); err != nil {
+						return err
+					}
+				}
+				return exa(1, 0, t.kept)
+			})
+		}
+	}
 	// The first release's setting: Web Search only (gateway-search).
 	for _, stream := range []bool{false, true} {
 		t.test(fmt.Sprintf("loop: a search, Web Search only (chat, stream %v)", stream), func() error {
 			t.runs++
-			a, err := sendAsk(t, ask{gateway: searchGatewayURL, stream: stream, tools: []string{"0g:web_search"}, user: "what is the weather?\n" + searchLine})
+			a, err := sendCounted(t, ask{gateway: searchGatewayURL, stream: stream, tools: []string{"0g:web_search"}, user: "what is the weather?\n" + searchLine})
 			if err != nil {
 				return err
 			}
@@ -653,15 +740,15 @@ func (t *suite) loop() {
 			f := ask{anthropic: anthropic, stream: stream, user: "read it", files: [][]byte{doc}, filename: filename}
 			t.withAll("loop: a PDF ("+kind+")", func() error {
 				t.runs++
-				a, err := sendAsk(t, f)
+				a, err := sendCounted(t, f)
 				if err != nil {
 					return err
 				}
 				if err := expect(a, stream, map[string]int{"file-parse": 1}); err != nil {
 					return err
 				}
-				if e := a.entries("file-parse"); e[0].Units != 2 {
-					return fmt.Errorf("file-parse units %d, want 2", e[0].Units)
+				if u := a.billed.ToolUnits["file-parse"]; u != 2 {
+					return fmt.Errorf("file-parse units %d, want 2", u)
 				}
 				if stream && !slices.Contains(a.comments, "0g file_parse") {
 					return fmt.Errorf("stream: no ': 0g file_parse' comment, got %q", a.comments)
@@ -692,7 +779,7 @@ func (t *suite) loop() {
 		if _, err := shimStatsOf(t.ctx, true); err != nil {
 			return err
 		}
-		a, err := sendAsk(t, ask{user: "read them", files: [][]byte{t.numbered(1), t.numbered(3), t.numbered(4)}, filename: filename})
+		a, err := sendCounted(t, ask{user: "read them", files: [][]byte{t.numbered(1), t.numbered(3), t.numbered(4)}, filename: filename})
 		if err != nil {
 			return err
 		}
@@ -704,12 +791,9 @@ func (t *suite) loop() {
 		if err := expect(a, false, map[string]int{"file-parse": 3}); err != nil {
 			return err
 		}
-		var units []int
-		for _, e := range a.entries("file-parse") {
-			units = append(units, e.Units)
-		}
-		if slices.Sort(units); !slices.Equal(units, []int{1, 3, 4}) {
-			return fmt.Errorf("file-parse units %v, want 1, 3 and 4", units)
+		// One file of each page count: 1, 3 and 4 units.
+		if u := a.billed.ToolUnits["file-parse"]; u != 8 {
+			return fmt.Errorf("file-parse units %d, want 8 (1, 3 and 4)", u)
 		}
 		return nil
 	})
@@ -720,7 +804,7 @@ func (t *suite) loop() {
 	big := t.pdf(bigDoc(t.personal, 4, 1_200_000)) // sealed, over 1 MiB: it needs a file place
 	// hold is below the broker's read deadline for the held uploads
 	// (5 s + 1 s a MiB, client/slow.go allowed), which would end them first.
-	busy := func(name string, hold time.Duration, check func(a answer, took time.Duration) error) {
+	busy := func(name string, hold time.Duration, check func(a loopAnswer, took time.Duration) error) {
 		t.withAll(name, func() error {
 			held := make(chan error, brokerFilePlaces)
 			started := 0
@@ -760,7 +844,7 @@ func (t *suite) loop() {
 			return check(a, took)
 		})
 	}
-	busy("loop: a PDF while the file places stay full: 429 tool_busy after two retries", 5500*time.Millisecond, func(a answer, took time.Duration) error {
+	busy("loop: a PDF while the file places stay full: 429 tool_busy after two retries", 5500*time.Millisecond, func(a loopAnswer, took time.Duration) error {
 		if a.status != 429 || a.code != "tool_busy" {
 			return fmt.Errorf("status %d, code %q", a.status, a.code)
 		}
@@ -772,7 +856,7 @@ func (t *suite) loop() {
 		}
 		return nil
 	})
-	busy("loop: a PDF while the file places are full for 2 s: parsed on a retry", 2*time.Second, func(a answer, took time.Duration) error {
+	busy("loop: a PDF while the file places are full for 2 s: parsed on a retry", 2*time.Second, func(a loopAnswer, took time.Duration) error {
 		t.runs++
 		if err := expect(a, false, map[string]int{"file-parse": 1}); err != nil {
 			return err
@@ -795,4 +879,56 @@ func (t *suite) loop() {
 			return nil
 		})
 	})
+}
+
+// billedAsTraced checks a loop answer's x_0g_trace against what routershim
+// billed while it ran (contract 5.7): the last model round's request id, a
+// provider, and in billing the sum of every call, a search's fee in
+// input_cost and total_cost and named in web_search_cost; and that x_0g_tools
+// is gone. tools is how many runs of each tool were billed: no other tool.
+// Only for an answer of sendCounted.
+func billedAsTraced(a loopAnswer, tools map[string]int) error {
+	b := a.billed
+	if a.listed {
+		return errors.New("the answer still has x_0g_tools")
+	}
+	if a.trace == nil {
+		return errors.New("the answer has no x_0g_trace")
+	}
+	if b.ModelRounds < 1 {
+		return errors.New("routershim billed no model round")
+	}
+	if a.trace.RequestID != b.LastModelRequestID || a.trace.Provider != b.LastModelProvider || a.trace.Provider == "" {
+		return fmt.Errorf("x_0g_trace names request %q and provider %q, want the last round's %q and %q",
+			a.trace.RequestID, a.trace.Provider, b.LastModelRequestID, b.LastModelProvider)
+	}
+	var toolSum int64
+	for tool, n := range b.ToolCalls {
+		if int64(tools[tool]) != n {
+			return fmt.Errorf("routershim billed %d %s calls, want %d", n, tool, tools[tool])
+		}
+	}
+	for tool, n := range tools {
+		if b.ToolCalls[tool] != int64(n) {
+			return fmt.Errorf("routershim billed %d %s calls, want %d", b.ToolCalls[tool], tool, n)
+		}
+	}
+	for _, c := range b.ToolCost {
+		toolSum += c
+	}
+	search := ""
+	if c := b.ToolCost["web-search"]; c != 0 {
+		search = fmt.Sprint(c)
+	}
+	want := fmt.Sprintf("input %d, output %d, total %d, web search %q, usd",
+		b.ModelInputCost+toolSum, b.ModelOutputCost, b.ModelTotalCost+toolSum, search)
+	bl := a.trace.Billing
+	if bl == nil {
+		return fmt.Errorf("x_0g_trace has no billing, want %s", want)
+	}
+	if got := fmt.Sprintf("input %s, output %s, total %s, web search %q, %s",
+		bl.InputCost, bl.OutputCost, bl.TotalCost, bl.WebSearchCost, bl.Currency); got != want {
+		return fmt.Errorf("x_0g_trace billing is %s, routershim billed %s", got, want)
+	}
+	return nil
 }

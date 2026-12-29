@@ -9,17 +9,19 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 : "${BROKER_REPO:?clone of 0g-serving-broker}" "${PROTOCOL_REPO:?clone of 0g-pc-e2ee}" "${CONTRACT_REPO:?clone of 0g-serving-contract}"
-BROKER=${BROKER:-4d0902cd} PROTOCOL=618ecad TOOL=$(git -C .. rev-parse --short "${TOOL:-HEAD}")
-GATEWAY=${GATEWAY:-} GATEWAY_BASE=${GATEWAY_BASE:-774fc1a}
+BROKER=${BROKER:-9ee93c22} PROTOCOL=53065b1 TOOL=$(git -C .. rev-parse --short "${TOOL:-HEAD}")
+GATEWAY=${GATEWAY:-} GATEWAY_BASE=${GATEWAY_BASE:-53065b1}
 # No default: the gateway under test turns the tools on by name (tool:web_search).
 [ -z "${GATEWAY_REPO:-}" ] || [ -n "$GATEWAY" ] || { echo "GATEWAY: the gateway commit under test" >&2; exit 1; }
 echo "tool-server at $TOOL"
-# The contract commit broker $BROKER pins as its submodule api/libs/0g-serving-contract.
+# The chain runs the contract commit broker $BROKER pins as its submodule
+# api/libs/0g-serving-contract (9ee93c22: 3ceeff03; on main since 9c630464: 4fdacff).
 # all-in-one's raven20241/hardhat-compute-network-contract:dev dates from 2025-05 and
 # lacks getAccountsByProvider, which this broker calls at startup.
-CONTRACT=3ceeff03ca66b07921a3579413accffe1d3a1446
+CONTRACT=$(git -C "$BROKER_REPO" rev-parse "$BROKER:api/libs/0g-serving-contract") || { echo "broker $BROKER has no contract submodule pin" >&2; exit 1; }
+git -C "$CONTRACT_REPO" cat-file -e "$CONTRACT^{commit}" 2>/dev/null || { echo "CONTRACT_REPO lacks $CONTRACT, which broker $BROKER pins: fetch it" >&2; exit 1; }
+echo "contract at $CONTRACT, as broker $BROKER pins it"
 rm -rf .build && mkdir -p .build/broker .build/pc .build/contract .build/tool .build/img-broker .build/img-client
-[ "$(git -C "$BROKER_REPO" rev-parse $BROKER:api/libs/0g-serving-contract)" = $CONTRACT ] || { echo "broker $BROKER does not pin contract $CONTRACT" >&2; exit 1; }
 git -C "$CONTRACT_REPO" archive $CONTRACT | tar -x -C .build/contract
 git -C "$BROKER_REPO" archive $BROKER api | tar -x -C .build/broker
 git -C "$PROTOCOL_REPO" archive $PROTOCOL protocol client | tar -x -C .build/pc

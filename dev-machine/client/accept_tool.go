@@ -172,6 +172,44 @@ func (t *suite) toolField() {
 	unseal("_e2ee with Unbound_fields", func(_ wire.Request, e2ee map[string]json.RawMessage) {
 		e2ee["Unbound_fields"] = json.RawMessage(`["tool"]`)
 	}, "case variant", 0)
+	// An _e2ee that repeats a member, whatever its values, is refused before
+	// anything is opened (protocol 53065b1, §7.8): a decoder that keeps what
+	// the first occurrence left could read another value than the AAD does. A
+	// broker on an earlier protocol opens the request with the repeated
+	// ciphertext (and runs it), and refuses the others for another reason.
+	for _, c := range []struct {
+		name    string
+		members [][2]string
+	}{
+		{"unbound_fields, the second [null]", [][2]string{{"unbound_fields", `[]`}, {"unbound_fields", `[null]`}}},
+		{"ciphertext, the second null", [][2]string{{"ciphertext", `null`}}},
+		{"sealed_fields, the second [null]", [][2]string{{"sealed_fields", `[null]`}}},
+	} {
+		t.test("broker: _e2ee repeats "+c.name+": 400 e2ee:, nothing run", func() error {
+			s, err := t.c.seal(t.c.encPub, "web-search", input)
+			if err != nil {
+				return err
+			}
+			env := map[string]json.RawMessage(s.env)
+			for _, m := range c.members {
+				if env, err = appendE2EEMember(env, m[0], m[1]); err != nil {
+					return err
+				}
+			}
+			body, err := json.Marshal(env)
+			if err != nil {
+				return err
+			}
+			r, err := t.c.post(t.ctx, &sealed{body: body}, nil)
+			if err != nil {
+				return err
+			}
+			if err := oldRefusal(r, "e2ee: unseal request", "more than once"); err != nil {
+				return err
+			}
+			return t.backendCalls(0)
+		})
+	}
 	// A router that adds model in the clear: the request has no unbound fields,
 	// so it no longer opens; it must not be read as a tool input with a model.
 	unseal("model added in the clear", func(env wire.Request, _ map[string]json.RawMessage) {
