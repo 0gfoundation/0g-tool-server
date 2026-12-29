@@ -18,7 +18,8 @@
 #   ./ctl.sh wide           8 MB sealed requests refused undecoded: time, memory
 #   ./ctl.sh edge           the broker's refusals, deadlines and attribution (also
 #                           with monitor-off), with the usage table locked, with
-#                           tool-server paused, after idle connections
+#                           tool-server paused, after idle connections, and
+#                           stopped with usage not yet written
 #   ./ctl.sh edge-nginx     the same broker behind its nginx.tool.conf
 #   ./ctl.sh logs SERVICE   show a service's log
 #   ./ctl.sh down           stop and remove the containers and the test database
@@ -128,6 +129,76 @@ lock_case() {
     else echo "FAIL  outcome=\"stalled\" went from $lstalled0 to $lstalled1, want a rise"; lrc=1; fi
   fi
   return $lrc
+}
+# stop_case: the broker stopped as a deploy stops it (docker stop: SIGTERM,
+# then SIGKILL at its stop_grace_period of 40 s) right after a search it has not
+# written yet (it writes usage every 5 s): shutdown must write it. Shown, not
+# inferred, from MySQL's general log (same host clock as the broker's log):
+# no write to hourly_usage_stat from the search until 50 ms before this stop's
+# "Shutting down server" line (the usage was still in memory; 50 ms as the log
+# line's timestamp is taken a little late), and one from then on. A periodic
+# write before that is tried again, at most 5 times; one that starts within
+# those 50 ms would pass without shutdown writing (rare). Then: every search
+# counted once, exit 0 within the grace, no usage logged as dropped, and the
+# same container started again.
+stop_dropped() { dc logs --no-color broker 2>/dev/null | grep -c -e 'reconciliation row dropped' -e 'did not finish in .* at shutdown' || true; }
+stop_sql() { dc exec -T -e MYSQL_PWD=123456 mysql mysql -uroot -N -e "$1"; }
+stop_restore() {
+  stop_sql "SET GLOBAL general_log = 'OFF'; TRUNCATE mysql.general_log; SET GLOBAL log_output = 'FILE'" >/dev/null 2>&1 || true
+  dc start broker >/dev/null 2>&1 || true
+  dc up -d --wait --no-recreate broker >/dev/null 2>&1
+}
+stop_case() {
+  sid=$(dc ps -q broker) && [ -n "$sid" ] || { echo "FAIL  the broker is not running"; return 1; }
+  [ "$(docker inspect -f '{{.Config.StopTimeout}}' "$sid")" = 40 ] || { echo "FAIL  the broker's stop timeout is not 40 s"; return 1; }
+  sbefore=$(usage_settled) || { echo "FAIL  hourly_usage_stat did not settle, or cannot query MySQL"; return 1; }
+  sruns0=$(tool_runs)
+  sdropped0=$(stop_dropped)
+  trap 'stop_restore' EXIT
+  trap 'stop_restore; exit 130' INT TERM
+  writes="CONVERT(argument USING utf8mb4) LIKE '%hourly_usage_stat%' AND command_type IN ('Execute', 'Query') AND CONVERT(argument USING utf8mb4) NOT LIKE 'SELECT%'"
+  sresult=uncovered
+  for stry in 1 2 3 4 5; do
+    stop_sql "SET GLOBAL log_output = 'TABLE'; TRUNCATE mysql.general_log; SET GLOBAL general_log = 'ON'" || { echo "FAIL  cannot turn on MySQL's general log"; sresult=error; break; }
+    dc run --rm -T client search >/dev/null || { echo "FAIL  a search before the stop failed"; sresult=error; break; }
+    slines0=$(docker logs "$sid" 2>&1 | grep -c 'Shutting down server' || true)
+    sstart=$(date +%s)
+    docker stop "$sid" >/dev/null || { echo "FAIL  docker stop broker"; sresult=error; break; }
+    stook=$(($(date +%s) - sstart))
+    stop_sql "SET GLOBAL general_log = 'OFF'" || { echo "FAIL  cannot turn off MySQL's general log"; sresult=error; break; }
+    sexit=$(docker inspect -f '{{.State.ExitCode}}' "$sid")
+    # docker logs, not compose: Compose 2.26 starts each line with an escape.
+    slog=$(docker logs -t "$sid" 2>&1 | grep 'Shutting down server' || true)
+    slines=$(printf '%s\n' "$slog" | grep -c 'Shutting down server' || true)
+    sdown=$(printf '%s\n' "$slog" | tail -n 1 | awk '{print $1}' | sed 's/Z$//' | cut -c1-26 | tr T ' ')
+    if [ "$sexit" != 0 ] || [ "$slines" -le "$slines0" ]; then
+      echo "FAIL  the broker stopped with exit code $sexit after ${stook} s (137: killed at the 40 s grace), shutdown lines $slines0 -> $slines"
+      sresult=error; break
+    fi
+    searly=$(stop_sql "SET time_zone = '+00:00'; SELECT COUNT(*) FROM mysql.general_log WHERE $writes AND event_time < TIMESTAMP('$sdown') - INTERVAL 50000 MICROSECOND") || { echo "FAIL  cannot read MySQL's general log"; sresult=error; break; }
+    slate=$(stop_sql "SET time_zone = '+00:00'; SELECT COUNT(*) FROM mysql.general_log WHERE $writes AND event_time >= TIMESTAMP('$sdown') - INTERVAL 50000 MICROSECOND") || { echo "FAIL  cannot read MySQL's general log"; sresult=error; break; }
+    dc start broker >/dev/null 2>&1; dc up -d --wait --no-recreate broker >/dev/null 2>&1 || { echo "FAIL  the broker did not start again"; sresult=error; break; }
+    if [ "$searly" -gt 0 ]; then echo "       try $stry: a periodic write took the usage before the stop; again"; continue; fi
+    if [ "$slate" -gt 0 ]; then sresult=covered; else sresult=unwritten; fi
+    break
+  done
+  stop_restore || { trap - EXIT INT TERM; echo "FAIL  the broker did not start again"; return 1; }
+  trap - EXIT INT TERM
+  src=0
+  case $sresult in
+  covered) echo "PASS  the broker exited 0 in ${stook} s and wrote the usage at shutdown ($slate write statements after its 'Shutting down server')" ;;
+  unwritten) echo "FAIL  the usage was not written before the stop, and shutdown wrote nothing"; src=1 ;;
+  uncovered) echo "FAIL  in 5 stops, a periodic write always took the usage first: not covered"; src=1 ;;
+  *) src=1 ;;
+  esac
+  sran=$(($(tool_runs) - sruns0))
+  safter=$(usage_settled) || { echo "FAIL  hourly_usage_stat did not settle, or cannot query MySQL"; return 1; }
+  if [ $sran -gt 0 ] && [ $((safter - sbefore)) = $sran ]; then echo "PASS  after the stops, hourly_usage_stat counts the $sran searches once each"
+  else echo "FAIL  after the stops, hourly_usage_stat counts $((safter - sbefore)) searches, tool-server ran $sran"; src=1; fi
+  sdropped=$(($(stop_dropped) - sdropped0))
+  if [ "$sdropped" = 0 ]; then echo "PASS  the broker logged no usage dropped at shutdown"
+  else echo "FAIL  the broker logged $sdropped lines of usage dropped at shutdown"; src=1; fi
+  return $src
 }
 # file-parser must not keep a file. A restart would clear /tmp, so check before.
 nothing_left() {
@@ -330,13 +401,16 @@ edge)
   # And searches after idle gaps still answer (a smoke check: Go also drops a
   # connection the peer has closed).
   dc run --rm -T client edge-idle || rc=1
+  # Last: it restarts the broker.
+  stop_case || rc=1
   exit $rc
   ;;
 edge-nginx)
   [ -z "$(round)" ] || { echo "edge-nginx needs the tool broker's own caps: ./ctl.sh down, then up mock" >&2; exit 1; }
   [ "$exa" = mock ] || { echo "edge-nginx needs mockexa" >&2; exit 1; }
   [ -f broker/nginx.tool.conf ] || { echo "no broker/nginx.tool.conf: this broker commit has none (build.sh)" >&2; exit 1; }
-  dc --profile nginx up -d --wait nginx-tool
+  # Recreated: nginx resolves the broker once, and edge restarts the broker.
+  dc --profile nginx up -d --wait --force-recreate nginx-tool
   rc=0
   # From a network nginx.tool.conf treats as outside: its public routes only.
   dc --profile nginx run --rm -T -e NGINX_URL=http://nginx-tool:80 client-outside edge-public || rc=1
