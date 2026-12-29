@@ -1,10 +1,18 @@
 #!/bin/bash
-# Builds the six test images for linux/amd64. The repositories are only read:
-# the source comes out of git at fixed commits, tool-server's at TOOL (HEAD).
+# Builds the test images for linux/amd64. The repositories are only read: the
+# source comes out of git at fixed commits, tool-server's at TOOL (HEAD). With
+# GATEWAY_REPO (a clone of 0g-pc-e2ee that has both commits), also the two
+# gateway images for the round with the gateway: GATEWAY, the build under test,
+# and GATEWAY_BASE, the commit of main it is compared with (where GATEWAY's
+# branch left main). Without it the gateway images are not rebuilt: an older
+# pair would still be sent by deploy.sh, and ./ctl.sh up prints their commits.
 set -euo pipefail
 cd "$(dirname "$0")"
 : "${BROKER_REPO:?clone of 0g-serving-broker}" "${PROTOCOL_REPO:?clone of 0g-pc-e2ee}" "${CONTRACT_REPO:?clone of 0g-serving-contract}"
 BROKER=${BROKER:-4d0902cd} PROTOCOL=618ecad TOOL=$(git -C .. rev-parse --short "${TOOL:-HEAD}")
+GATEWAY=${GATEWAY:-} GATEWAY_BASE=${GATEWAY_BASE:-774fc1a}
+# No default: the gateway under test turns the tools on by name (tool:web_search).
+[ -z "${GATEWAY_REPO:-}" ] || [ -n "$GATEWAY" ] || { echo "GATEWAY: the gateway commit under test" >&2; exit 1; }
 echo "tool-server at $TOOL"
 # The contract commit broker $BROKER pins as its submodule api/libs/0g-serving-contract.
 # all-in-one's raven20241/hardhat-compute-network-contract:dev dates from 2025-05 and
@@ -20,7 +28,7 @@ git -C .. archive $TOOL | tar -x -C .build/tool
 export CGO_ENABLED=0 GOOS=linux GOARCH=amd64
 (cd .build/broker/api && go build -trimpath -buildvcs=false -o ../../img-broker/broker .) &
 (cd client && go build -trimpath -buildvcs=false -o ../.build/img-client/client .) &
-wait %1; wait %2
+wait %1 || { kill %2 2>/dev/null; wait %2 || true; exit 1; }; wait %2
 # The same client for an Apple silicon Mac, to verify a saved quote elsewhere.
 (cd client && CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o ../.build/client-mac .)
 
@@ -33,3 +41,17 @@ docker build -q --platform linux/amd64 -t file-parser:dev --label "source=tool-s
 docker build -q --platform linux/amd64 -f hardhat/Dockerfile -t hardhat-contract:dev --label "source=contract@$CONTRACT" .build/contract
 # By platform: a Mac would otherwise only have the arm64 one, which the machine cannot run.
 docker pull -q --platform linux/amd64 mysql:8.0
+
+[ -n "${GATEWAY_REPO:-}" ] || exit 0
+echo "gateway at $GATEWAY, main at $GATEWAY_BASE"
+rm -rf .build/gw .build/gw-base .build/img-gw .build/img-gw-base
+mkdir -p .build/gw .build/gw-base .build/img-gw/bin .build/img-gw-base/bin
+git -C "$GATEWAY_REPO" archive $GATEWAY client protocol | tar -x -C .build/gw
+git -C "$GATEWAY_REPO" archive $GATEWAY_BASE client protocol | tar -x -C .build/gw-base
+export CGO_ENABLED=0 GOOS=linux GOARCH=amd64
+(cd .build/gw/client && go build -trimpath -buildvcs=false -o ../../img-gw/bin/ ./cmd/gateway ./cmd/mockupstream ./cmd/gwcompare) &
+(cd .build/gw-base/client && go build -trimpath -buildvcs=false -o ../../img-gw-base/bin/ ./cmd/gateway) &
+wait %1 || { kill %2 2>/dev/null; wait %2 || true; exit 1; }; wait %2
+cp gateway/Dockerfile .build/img-gw/; cp gateway/Dockerfile .build/img-gw-base/
+docker build -q --platform linux/amd64 -t gateway:dev --label "source=gateway@$GATEWAY" .build/img-gw
+docker build -q --platform linux/amd64 -t gateway-main:dev --label "source=gateway@$GATEWAY_BASE" .build/img-gw-base

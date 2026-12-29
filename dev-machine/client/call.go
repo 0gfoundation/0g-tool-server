@@ -42,7 +42,10 @@ func (c *client) do(ctx context.Context, method, url string, body []byte, h http
 
 // session makes the broker's bearer token: a JSON token and the wallet's
 // signature over it, as the 0G SDK does.
-func session(key string) string {
+func session(key string) string { return sessionFor(key, provider) }
+
+// sessionFor is session for another provider's broker.
+func sessionFor(key, provider string) string {
 	raw, err := hex.DecodeString(key)
 	if err != nil {
 		panic("bad test key")

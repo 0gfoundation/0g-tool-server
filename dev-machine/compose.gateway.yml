@@ -1,0 +1,226 @@
+# The round with the gateway, on the dev machine only (the gateways verify real
+# quotes): ./ctl.sh up mock gateway [all]. Gateways with the same flags but for
+# -seal-models: main; the new build with the tools off; with Web Search only
+# (the first release's setting, GATEWAY_SEARCH_TOOLS); with all, all three
+# (profile all-tools, GATEWAY_ALL_TOOLS, for the fetch and file cases; a build
+# with Web Search alone refuses that setting); and main and the new build both
+# with -seal-models=* (every model sealed, which turns no tool on in a gateway
+# that turns tools on only by name), a variant of tools off. routershim stands
+# in for the router; a chatbot broker in front of mockupstream serves the sealed
+# model, so it has a real quote and signature. No port is published.
+x-gateway: &gateway
+  platform: linux/amd64
+  healthcheck:
+    test: ["CMD", "/usr/bin/gateway", "-health", "-listen", ":8080"]
+    interval: 5s
+    timeout: 5s
+    retries: 60
+  depends_on:
+    routershim: {condition: service_started}
+    broker: {condition: service_healthy}
+    broker-model: {condition: service_healthy}
+services:
+  mockupstream:
+    image: gateway:dev
+    platform: linux/amd64
+    # A cap per container, so that gwload with large requests (GWLOAD_SIZE)
+    # gets one container killed, not the whole machine (8 GiB).
+    mem_limit: 768m
+    memswap_limit: 768m # no swap on top
+    entrypoint: ["/usr/bin/mockupstream"]
+    environment:
+      MOCK_LISTEN: ":8080"
+      MOCK_PLAINTEXT: "true" # the models in the clear; the sealed one comes through broker-model
+      MOCK_ADVERTISE: "http://mockupstream:8080"
+      MOCK_TTFT: "200ms"
+
+  mysql-model:
+    image: mysql:8.0
+    platform: linux/amd64
+    environment:
+      MYSQL_ROOT_PASSWORD: "123456" # test only; reachable from this network only
+      MYSQL_DATABASE: provider
+    volumes:
+      - mysql-model-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysql -h127.0.0.1 -uroot -p123456 -e 'USE provider' 2>/dev/null"]
+      interval: 5s
+      timeout: 10s
+      retries: 60
+
+  broker-model:
+    image: broker:dev
+    platform: linux/amd64
+    # A cap per container, so that gwload with large requests (GWLOAD_SIZE)
+    # gets one container killed, not the whole machine (8 GiB).
+    mem_limit: 1g
+    memswap_limit: 1g # no swap on top
+    command: ["0g-inference-server"]
+    environment:
+      PORT: "3080"
+      CONFIG_FILE: /etc/broker/config.yaml
+      NETWORK: phala
+    volumes:
+      - ./broker/config.model.yaml:/etc/broker/config.yaml:ro
+      - /var/run/dstack.sock:/var/run/dstack.sock
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3080/v1/e2ee/pubkey"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+    depends_on:
+      hardhat: {condition: service_healthy}
+      mysql-model: {condition: service_healthy}
+      mockupstream: {condition: service_started}
+
+  routershim:
+    image: tee-tool-client:dev
+    platform: linux/amd64
+    # A cap per container, so that gwload with large requests (GWLOAD_SIZE)
+    # gets one container killed, not the whole machine (8 GiB).
+    mem_limit: 512m
+    memswap_limit: 512m # no swap on top
+    command: ["routershim"]
+    environment:
+      TEE: ${TEE:?set by ctl.sh}
+      EXA: ${EXA:?set by ctl.sh}
+      SHIM_LISTEN: ":8080"
+      UPSTREAM_MOCK_URL: "http://mockupstream:8080"
+      MODEL_BROKER_URL: "http://broker-model:3080"
+      SHIM_SEALED_MODELS: "mock-model"
+
+  gateway-main:
+    <<: *gateway
+    image: gateway-main:dev
+    # The same flags as gateway-new but for the tools in -seal-models.
+    command:
+      - "-listen=:8080"
+      - "-metrics-listen=:9090"
+      - "-router-url=http://routershim:8080"
+      - "-attest=true"
+      - "-onchain=false"
+      - "-warm=false"
+      - "-runtime-releases=false"
+      - "-verify-responses=true"
+      - "-auto-classifier-model=mock-model"
+      - "-seal-models=mock-model"
+
+  gateway-off:
+    <<: *gateway
+    image: gateway:dev
+    command:
+      - "-listen=:8080"
+      - "-metrics-listen=:9090"
+      - "-router-url=http://routershim:8080"
+      - "-attest=true"
+      - "-onchain=false"
+      - "-warm=false"
+      - "-runtime-releases=false"
+      - "-verify-responses=true"
+      - "-auto-classifier-model=mock-model"
+      - "-seal-models=mock-model"
+
+  gateway-main-star:
+    <<: *gateway
+    image: gateway-main:dev
+    command:
+      - "-listen=:8080"
+      - "-metrics-listen=:9090"
+      - "-router-url=http://routershim:8080"
+      - "-attest=true"
+      - "-onchain=false"
+      - "-warm=false"
+      - "-runtime-releases=false"
+      - "-verify-responses=true"
+      - "-auto-classifier-model=mock-model"
+      - "-seal-models=*"
+
+  gateway-star:
+    <<: *gateway
+    image: gateway:dev
+    command:
+      - "-listen=:8080"
+      - "-metrics-listen=:9090"
+      - "-router-url=http://routershim:8080"
+      - "-attest=true"
+      - "-onchain=false"
+      - "-warm=false"
+      - "-runtime-releases=false"
+      - "-verify-responses=true"
+      - "-auto-classifier-model=mock-model"
+      - "-seal-models=*"
+
+  gateway-search:
+    <<: *gateway
+    # A cap per container, so that gwload with large requests (GWLOAD_SIZE)
+    # gets one container killed, not the whole machine (8 GiB).
+    # No GOMEMLIMIT: the gateway would derive a lower -max-inflight from it.
+    mem_limit: 2560m
+    memswap_limit: 2560m # no swap on top
+    environment:
+      # The tool-loop caps, as ctl.sh up was given them; client loopload
+      # expects the same (LOOP_CAP, LOOP_PER_CALLER below). A build without a
+      # per-caller cap ignores the second.
+      ZG_GATEWAY_TOOL_LOOP_MAX_INFLIGHT: ${GATEWAY_LOOP_CAP:?set by ctl.sh up gateway}
+      ZG_GATEWAY_TOOL_LOOP_MAX_PER_CALLER: ${GATEWAY_LOOP_PER_CALLER:?set by ctl.sh up gateway}
+    image: gateway:dev
+    command:
+      - "-listen=:8080"
+      - "-metrics-listen=:9090"
+      - "-router-url=http://routershim:8080"
+      - "-attest=true"
+      - "-onchain=false"
+      - "-warm=false"
+      - "-runtime-releases=false"
+      - "-verify-responses=true"
+      - "-auto-classifier-model=mock-model"
+      - "-seal-models=mock-model,${GATEWAY_SEARCH_TOOLS:-tool:web_search}"
+
+  gateway-new:
+    <<: *gateway
+    # A cap per container, so that gwload with large requests (GWLOAD_SIZE)
+    # gets one container killed, not the whole machine (8 GiB).
+    # No GOMEMLIMIT: the gateway would derive a lower -max-inflight from it.
+    mem_limit: 2560m
+    memswap_limit: 2560m # no swap on top
+    environment:
+      # The tool-loop caps, as ctl.sh up was given them; client loopload
+      # expects the same (LOOP_CAP, LOOP_PER_CALLER below). A build without a
+      # per-caller cap ignores the second.
+      ZG_GATEWAY_TOOL_LOOP_MAX_INFLIGHT: ${GATEWAY_LOOP_CAP:?set by ctl.sh up gateway}
+      ZG_GATEWAY_TOOL_LOOP_MAX_PER_CALLER: ${GATEWAY_LOOP_PER_CALLER:?set by ctl.sh up gateway}
+    profiles: ["all-tools"]
+    image: gateway:dev
+    command:
+      - "-listen=:8080"
+      - "-metrics-listen=:9090"
+      - "-router-url=http://routershim:8080"
+      - "-attest=true"
+      - "-onchain=false"
+      - "-warm=false"
+      - "-runtime-releases=false"
+      - "-verify-responses=true"
+      - "-auto-classifier-model=mock-model"
+      - "-seal-models=mock-model,${GATEWAY_ALL_TOOLS:-tool:web_search,tool:web_fetch,tool:file_parse}"
+
+  client:
+    environment:
+      LOOP_CAP: ${GATEWAY_LOOP_CAP:?set by ctl.sh up gateway}
+      LOOP_PER_CALLER: ${GATEWAY_LOOP_PER_CALLER:?set by ctl.sh up gateway}
+
+  broker:
+    # ctl.sh up gateway writes this: config.yaml with a cap of 200 instead of
+    # 20, so that the gateway's loops reach the tool-loop cap first.
+    volumes:
+      - ./broker/.config.gateway.yaml:/etc/broker/config.yaml:ro
+
+  gwcompare:
+    image: gateway:dev
+    platform: linux/amd64
+    profiles: ["client"]
+    entrypoint: ["/usr/bin/gwcompare"]
+    volumes:
+      - ./reports:/reports
+
+volumes:
+  mysql-model-data:
