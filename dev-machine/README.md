@@ -121,6 +121,14 @@ per-user tables, none not whitelisted in `hourly_usage_stat`, and that account's
 address nowhere. Not covered here: that a tool broker with the whitelist off or
 empty refuses to start; the broker's config unit tests cover it.
 
+`accept` also sends eight secrets made up for each run: a WIF key, an xprv key,
+a Solana key as base58 and as a list of 64 numbers, 64 hex digits split three
+ways, and an `Authorization: Basic` login. Each must reach mockexa with the
+marker kept and no piece of the key left (every piece of 12 characters, 8 hex
+digits or 8 numbers), and the tool server must report exactly one redaction of
+the expected type. A key cannot carry the marker, so one piece of each is
+recorded as a marker too and `scan` looks for it.
+
 `accept` also covers scanned pages (`ocr_pages`): which pages come as text and
 which as pictures, that the pictures are gray, 1280 pixels on the longer side and
 of the right kind of page (a line, or more), the units, that no page is lost when
