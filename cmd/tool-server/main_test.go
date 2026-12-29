@@ -23,15 +23,23 @@ import (
 func env(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
 
 func TestBadConfig(t *testing.T) {
-	for name, m := range map[string]map[string]string{
-		"no key":       {},
-		"blank key":    {"EXA_API_KEY": " \n"},
-		"bad base URL": {"EXA_API_KEY": "secret-key-value", "EXA_BASE_URL": "api.exa.ai"},
-		"bad parser":   {"EXA_API_KEY": "secret-key-value", "FILE_PARSER_SOCKET": "http://file-parser:8081"},
-		"bad address":  {"EXA_API_KEY": "secret-key-value", "LISTEN_ADDR": "nowhere"},
+	key := map[string]string{"EXA_API_KEY": "secret-key-value"}
+	good := upstream{exaURL: "http://127.0.0.1:1", listenAddr: "127.0.0.1:0"}
+	for name, c := range map[string]struct {
+		env map[string]string
+		up  upstream
+	}{
+		"no key":       {nil, good},
+		"blank key":    {map[string]string{"EXA_API_KEY": " \n"}, good},
+		"bad base URL": {key, upstream{exaURL: "api.exa.ai", listenAddr: "127.0.0.1:0"}},
+		"no roots":     {key, upstream{exaURL: "https://api.exa.ai", listenAddr: "127.0.0.1:0"}},
+		"bad parser":   {map[string]string{"EXA_API_KEY": "secret-key-value", "FILE_PARSER_SOCKET": "http://file-parser:8081"}, good},
+		"bad address":  {key, upstream{exaURL: "http://127.0.0.1:1", listenAddr: "nowhere"}},
 	} {
 		var log bytes.Buffer
-		err := run(context.Background(), env(m), slog.New(slog.NewJSONHandler(&log, nil)), nil)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second) // should it start after all
+		defer cancel()
+		err := run(ctx, env(c.env), c.up, slog.New(slog.NewJSONHandler(&log, nil)), nil)
 		if err == nil {
 			t.Fatalf("%s: run succeeded", name)
 		}
@@ -92,7 +100,7 @@ func TestShutdown(t *testing.T) {
 	var log bytes.Buffer
 	addr, done := make(chan net.Addr, 1), make(chan error, 1)
 	go func() {
-		done <- run(ctx, env(map[string]string{"EXA_API_KEY": "secret-key-value", "EXA_BASE_URL": fake.URL, "LISTEN_ADDR": "127.0.0.1:0"}),
+		done <- run(ctx, env(map[string]string{"EXA_API_KEY": "secret-key-value"}), upstream{exaURL: fake.URL, listenAddr: "127.0.0.1:0"},
 			slog.New(slog.NewJSONHandler(&log, nil)), func(a net.Addr) { addr <- a })
 	}()
 	resp, err := http.Post("http://"+(<-addr).String()+"/tools/run", "application/json",

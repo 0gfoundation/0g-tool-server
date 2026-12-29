@@ -1,5 +1,7 @@
 services:
   tool-server:
+    # The production build only talks to the real Exa.
+    image: tool-server-mockexa:dev
     environment:
       EXA_API_KEY: mock-key
       EXA_BASE_URL: http://mockexa:8080

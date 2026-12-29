@@ -36,7 +36,7 @@ func do(t *testing.T, h http.HandlerFunc, body string) result {
 		h(w, r)
 	}))
 	defer fake.Close()
-	client, err := exa.New(fake.URL, "secret-key-value")
+	client, err := exa.New(fake.URL, "secret-key-value", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
