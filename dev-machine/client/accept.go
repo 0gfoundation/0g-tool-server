@@ -285,6 +285,7 @@ func (c *client) accept(ctx context.Context) error {
 	}
 	t.toolField()
 	t.webSearch()
+	t.walletSecrets()
 	t.webFetch()
 	t.fileParse()
 	t.scans()
