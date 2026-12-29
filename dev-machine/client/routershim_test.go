@@ -3,11 +3,13 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/0gfoundation/0g-pc-e2ee/protocol/crypto"
 	"github.com/0gfoundation/0g-pc-e2ee/protocol/wire"
@@ -624,5 +626,208 @@ func TestAppendE2EEMember(t *testing.T) {
 	}
 	if _, err := appendE2EEMember(map[string]json.RawMessage{"_e2ee": json.RawMessage(`{}`)}, "v", "{"); err == nil {
 		t.Error("value not JSON: no error")
+	}
+}
+
+// The router's budget for a tool call (60ba2fba3): not sent with less than the
+// floor left, cut at its end.
+func TestRoutershimToolBudget(t *testing.T) {
+	defer budget.Store(nil)
+	search, file := sealForShim(t, "web-search").body, sealForShim(t, "file-parse").body
+
+	shrink := func(b toolBudget) { budget.Store(&shrunkBudget{b, time.Now().Add(time.Minute)}) }
+	shrink(toolBudget{Total: 30 * time.Second, Floor: 25 * time.Second, FileFloor: 40 * time.Second})
+	if w, calls := runShim(t, file, 200, "{}"); w.Code != 408 || calls != 0 {
+		t.Fatalf("file-parse with less than its floor: %d after %d calls, want 408 before any", w.Code, calls)
+	} else if _, code := shimError(t, w); code != "request_timeout" {
+		t.Fatalf("code %q", code)
+	}
+	if w, calls := runShim(t, search, 404, `{"error":{"message":"m","type":"x","code":"unknown_tool"}}`); w.Code != 404 || calls != 1 {
+		t.Fatalf("web-search within its floor: %d after %d calls, want the broker's 404", w.Code, calls)
+	}
+
+	// Cut before the broker's headers: 502 provider_error, nothing billed.
+	shrink(toolBudget{Total: 300 * time.Millisecond})
+	b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { time.Sleep(2 * time.Second) }))
+	defer b.Close()
+	old := brokerURL
+	brokerURL = b.URL
+	defer func() { brokerURL = old }()
+	w := httptest.NewRecorder()
+	var traces atomic.Int64
+	bills := new(ledger)
+	start := time.Now()
+	toolRun(w, httptest.NewRequest("POST", "/v1/tools/run", bytes.NewReader(search)), b.Client(), &traces, new(atomic.Int64), bills)
+	if took := time.Since(start); w.Code != 502 || took > time.Second {
+		t.Fatalf("cut: %d after %v", w.Code, took)
+	}
+	if _, code := shimError(t, w); code != "provider_error" {
+		t.Fatalf("code %q", code)
+	}
+	if got := bills.read(); len(got.ToolCalls) != 0 {
+		t.Fatalf("billed %v", got.ToolCalls)
+	}
+}
+
+// A provider's error relayed carries who answered (the router's withErrorTrace).
+func TestRoutershimRelayedErrorTrace(t *testing.T) {
+	w, _ := runShim(t, sealForShim(t, "web-search").body, 404, `{"error":{"message":"m","type":"x","code":"unknown_tool"}}`)
+	var e struct {
+		Trace struct {
+			RequestID string `json:"request_id"`
+			Provider  string `json:"provider"`
+		} `json:"x_0g_trace"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &e); err != nil || e.Trace.RequestID == "" || e.Trace.Provider != provider {
+		t.Fatalf("body %s: %v", w.Body.String(), err)
+	}
+}
+
+// A shrunk budget lapses.
+func TestRoutershimBudgetLapses(t *testing.T) {
+	defer budget.Store(nil)
+	budget.Store(&shrunkBudget{toolBudget{Total: time.Second}, time.Now().Add(-time.Second)})
+	if currentBudget() != routerBudget {
+		t.Fatal("a lapsed budget still holds")
+	}
+}
+
+// Cut while the broker's 200 is read: 502 invalid_sealed_response, not billed.
+func TestRoutershimCutWhileReading(t *testing.T) {
+	defer budget.Store(nil)
+	budget.Store(&shrunkBudget{toolBudget{Total: 300 * time.Millisecond}, time.Now().Add(time.Minute)})
+	b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(`{"_e2ee":`))
+		w.(http.Flusher).Flush()
+		time.Sleep(2 * time.Second)
+	}))
+	defer b.Close()
+	old := brokerURL
+	brokerURL = b.URL
+	defer func() { brokerURL = old }()
+	w := httptest.NewRecorder()
+	var traces atomic.Int64
+	bills := new(ledger)
+	toolRun(w, httptest.NewRequest("POST", "/v1/tools/run", bytes.NewReader(sealForShim(t, "web-search").body)), b.Client(), &traces, new(atomic.Int64), bills)
+	if _, code := shimError(t, w); w.Code != 502 || code != "invalid_sealed_response" {
+		t.Fatalf("%d %s", w.Code, code)
+	}
+	if got := bills.read(); len(got.ToolCalls) != 0 {
+		t.Fatalf("billed %v", got.ToolCalls)
+	}
+}
+
+// Every error relayed from the broker carries x_0g_trace; routershim's own
+// answers (the router's) carry none.
+func TestRoutershimTraceOnRelayedOnly(t *testing.T) {
+	body := sealForShim(t, "web-search").body
+	for _, c := range []struct {
+		name   string
+		status int
+		reply  string
+		traced bool
+	}{
+		{"unknown_tool", 404, `{"error":{"message":"m","type":"x","code":"unknown_tool"}}`, true},
+		{"key mismatch", 409, `{"error":"e2ee_key_mismatch: stale"}`, true},
+		{"old-format e2ee", 400, `{"error":"e2ee: unseal request"}`, true},
+		{"not allowed", 403, `{"error":{"message":"m","type":"permission_error","code":"tool_caller_not_allowed"}}`, true},
+		{"unshaped", 500, `not json`, true},
+		{"unreadable 200", 200, `not json`, false},
+		{"an error over 16 MiB", 500, `{"error":"` + strings.Repeat("x", 16<<20) + `"}`, true},
+	} {
+		w, _ := runShim(t, body, c.status, c.reply)
+		assertTrace(t, c.name, w, c.traced)
+	}
+	// The router's own budget answers: 408 not sent, 502 provider_error cut.
+	defer budget.Store(nil)
+	budget.Store(&shrunkBudget{toolBudget{Total: 30 * time.Second, Floor: 40 * time.Second}, time.Now().Add(time.Minute)})
+	w, _ := runShim(t, body, 200, "{}")
+	assertTrace(t, "408 request_timeout", w, false)
+	budget.Store(&shrunkBudget{toolBudget{Total: 300 * time.Millisecond}, time.Now().Add(time.Minute)})
+	b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { time.Sleep(2 * time.Second) }))
+	defer b.Close()
+	old := brokerURL
+	brokerURL = b.URL
+	defer func() { brokerURL = old }()
+	w = httptest.NewRecorder()
+	var traces atomic.Int64
+	toolRun(w, httptest.NewRequest("POST", "/v1/tools/run", bytes.NewReader(body)), b.Client(), &traces, new(atomic.Int64), new(ledger))
+	if _, code := shimError(t, w); code != "provider_error" {
+		t.Fatalf("cut: %d %s", w.Code, code)
+	}
+	assertTrace(t, "502 provider_error", w, false)
+}
+
+func assertTrace(t *testing.T, name string, w *httptest.ResponseRecorder, traced bool) {
+	t.Helper()
+	var e struct {
+		Trace *struct {
+			RequestID string `json:"request_id"`
+			Provider  string `json:"provider"`
+		} `json:"x_0g_trace"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &e); err != nil {
+		t.Fatalf("%s: %s", name, w.Body.String())
+	}
+	if traced {
+		if e.Trace == nil || e.Trace.RequestID != w.Header().Get("X-Request-ID") || e.Trace.Provider != provider {
+			t.Errorf("%s: %d %s, want x_0g_trace with request_id and provider", name, w.Code, w.Body.String())
+		}
+	} else if e.Trace != nil {
+		t.Errorf("%s: %d %s, want no x_0g_trace", name, w.Code, w.Body.String())
+	}
+}
+
+// The arrival is taken before the body is read: a body slower than the budget
+// leaves less than the floor, and the call is not sent.
+func TestRoutershimArrivalBeforeTheBody(t *testing.T) {
+	defer budget.Store(nil)
+	budget.Store(&shrunkBudget{toolBudget{Total: 500 * time.Millisecond, Floor: 300 * time.Millisecond, FileFloor: 300 * time.Millisecond}, time.Now().Add(time.Minute)})
+	body := sealForShim(t, "web-search").body
+	pr, pw := io.Pipe()
+	go func() { time.Sleep(400 * time.Millisecond); _, _ = pw.Write(body); _ = pw.Close() }()
+	w, calls := shimRun(t, httptest.NewRequest("POST", "/v1/tools/run", pr), 200, []byte("{}"))
+	if _, code := shimError(t, w); w.Code != 408 || code != "request_timeout" || calls != 0 {
+		t.Fatalf("%d %s after %d broker calls, want 408 request_timeout before any", w.Code, code, calls)
+	}
+}
+
+// serveToolRun keeps its last answer for /shim/stats; web-fetch is billed at
+// 5000 a unit, and the 200's trace is request_id and billing only.
+func TestRoutershimServeToolRun(t *testing.T) {
+	defer budget.Store(nil)
+	c := sealForShim(t, "web-fetch")
+	b := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(c.reply(t, "web-fetch", 1, "x_0g_trace"))
+	}))
+	defer b.Close()
+	old := brokerURL
+	brokerURL = b.URL
+	defer func() { brokerURL = old }()
+	var traces atomic.Int64
+	var st shimStats
+	bills := new(ledger)
+	w := httptest.NewRecorder()
+	serveToolRun(w, httptest.NewRequest("POST", "/v1/tools/run", bytes.NewReader(c.body)), b.Client(), &traces, &st, bills)
+	var frame struct {
+		Trace map[string]json.RawMessage `json:"x_0g_trace"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &frame); err != nil || w.Code != 200 {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	if len(frame.Trace) != 2 || frame.Trace["request_id"] == nil || !strings.Contains(string(frame.Trace["billing"]), `"total_cost":"5000"`) {
+		t.Fatalf("trace %s", w.Body.String())
+	}
+	if got := bills.read(); got.ToolCost["web-fetch"] != 5000 {
+		t.Fatalf("billed %v", got.ToolCost)
+	}
+	if l := lastToolAnswer.Load(); l == nil || l.Status != 200 || l.Code != "" {
+		t.Fatalf("last_tool %+v", l)
+	}
+	budget.Store(&shrunkBudget{toolBudget{Total: 30 * time.Second, Floor: 40 * time.Second}, time.Now().Add(time.Minute)})
+	serveToolRun(httptest.NewRecorder(), httptest.NewRequest("POST", "/v1/tools/run", bytes.NewReader(c.body)), b.Client(), &traces, &st, bills)
+	if l := lastToolAnswer.Load(); l == nil || l.Status != 408 || l.Code != "request_timeout" {
+		t.Fatalf("last_tool %+v", l)
 	}
 }

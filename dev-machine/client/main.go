@@ -26,6 +26,7 @@ import (
 	"context"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -37,6 +38,7 @@ var (
 	brokerURL = env("BROKER_URL", "http://broker:3080")
 	toolURL   = env("TOOL_URL", "http://tool-server:8080")
 	mockURL   = env("MOCK_URL", "http://mockexa:8080")
+	nginxURL  = env("NGINX_URL", "http://nginx-tool:80") // nginx.tool.conf in front of the broker
 	rpcURL    = env("RPC_URL", "http://hardhat:8545")
 	contract  = env("CONTRACT", "0x0165878A594ca255338adfa4d48449f69242Eb8F")
 	provider  = env("PROVIDER", "0x70997970C51812dc3A010C7d01b50e0d17dc79C8")
@@ -55,7 +57,7 @@ func env(name, fallback string) string {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: client accept|degraded|slow|parse|bench|load|crowd|routershim|loop|loopload|wide|search|fetch|quote|verify")
+		fmt.Fprintln(os.Stderr, "usage: client accept|degraded|slow|edge|edge-latency|edge-hang|edge-idle|edge-nginx|edge-public|usage-metrics|parse|bench|load|crowd|routershim|loop|loopload|wide|search|fetch|quote|verify")
 		os.Exit(2)
 	}
 	// Every command but routershim, which serves until it is stopped, ends in 10 minutes.
@@ -86,7 +88,8 @@ func run(ctx context.Context, cmd string, args []string) error {
 	if os.Getenv("EXA") == "real" {
 		switch cmd {
 		// routershim would pass real searches through uncounted: not with the real Exa.
-		case "accept", "degraded", "slow", "parse", "bench", "load", "crowd", "routershim", "loop", "loopload", "wide":
+		case "accept", "degraded", "slow", "parse", "bench", "load", "crowd", "routershim", "loop", "loopload", "wide",
+			"edge", "edge-latency", "edge-hang", "edge-idle", "edge-nginx", "edge-public":
 			return fmt.Errorf("%s needs mockexa, not the real Exa", cmd)
 		case "search", "fetch":
 			if err := spendBudget(); err != nil {
@@ -107,6 +110,16 @@ func run(ctx context.Context, cmd string, args []string) error {
 		return err
 	}
 
+	// The broker's usage-write failure counters, from /metrics: no session needed.
+	if cmd == "usage-metrics" {
+		return usageMetrics(ctx)
+	}
+
+	// From client-outside, which reaches nginx-tool only: no broker to connect to.
+	if cmd == "edge-public" {
+		return (&client{http: &http.Client{Timeout: 30 * time.Second}}).edgePublic(ctx)
+	}
+
 	c, err := connect(ctx, cmd == "quote")
 	if err != nil {
 		return err
@@ -120,6 +133,16 @@ func run(ctx context.Context, cmd string, args []string) error {
 		return c.degraded(ctx)
 	case "slow":
 		return c.slow(ctx)
+	case "edge":
+		return c.edge(ctx)
+	case "edge-latency":
+		return c.edgeLatency(ctx, *n, 2*time.Second)
+	case "edge-hang":
+		return c.edgeHang(ctx)
+	case "edge-idle":
+		return c.edgeIdle(ctx, []time.Duration{35 * time.Second, 65 * time.Second, 95 * time.Second})
+	case "edge-nginx":
+		return c.edgeNginx(ctx)
 	case "parse":
 		return c.parseOnce(ctx)
 	case "load":

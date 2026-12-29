@@ -60,3 +60,8 @@ whitelist:
 # Without it the broker does not send ZG-Failure-Source, which the router reads.
 monitor:
   enable: true
+  # Who may read /metrics: the address of a test key published in this
+  # repository (client/metrics.go), so ctl.sh edge can read
+  # broker_tool_usage_write_failures_total. Test only: never set this reader on
+  # a real broker, or anyone with this repository can read its metrics.
+  metricsReader: "0x8461dffd9429a493f77822d060cb2f3cdd2d19d5"

@@ -60,9 +60,51 @@ it plaintext. Without `GATEWAY_REPO` the gateway images are not rebuilt.
 # The broker with a Go memory limit: down, then BROKER_GOMEMLIMIT=700MiB ./ctl.sh up mock
 ./ctl.sh client crowd -calls 30    # more searches and pages at once than the broker takes (also -calls 40)
 ./ctl.sh wide                      # 8 MB sealed requests the broker must refuse undecoded
+./ctl.sh edge                      # the broker's edges (below), about 6 minutes
+./ctl.sh edge-nginx                # the same broker behind its own nginx.tool.conf
 ./ctl.sh scan 13800138000 555-2671 '4111 1111' 192.168.77.13
 ./ctl.sh down
+# monitor.enable off: the attribution must not change
+./ctl.sh up mock monitor-off; ./ctl.sh edge; ./ctl.sh scan ...; ./ctl.sh down
 ```
+
+`edge` checks the tool broker's edges (broker 9b58f3a7 or later):
+- the refusals that come before the body is read, sent over 10 s and answered
+  within 2 s: an Authorization over 8 KiB, one that does not parse, a caller
+  outside the whitelist (403, even with a bad signature, or a 12 MB body), the
+  whitelisted address with a signature not its key's (400);
+- a small body that stalls: 408 at about 5 s;
+- the routes of other service types (`/v1/async`, `/v1/lora`): gin's own 404;
+- a result with Content-Length; tool-server's error codes with the broker's own
+  words; who is blamed (`ZG-Failure-Source`) for 404, 502 and 429;
+- with the usage table locked for 75 s: 30 searches in a row, more than the
+  broker's 20 places, get no 429 (a call waiting for its usage row must not
+  keep its place); then 10 searches on new connections and 10 on one
+  connection must each answer within 2 s. Unlocked, `hourly_usage_stat` must
+  count every search tool-server ran once, no more and no less (the broker sums usage in
+  memory and writes it every 5 s); the write that waited over 30 s must be
+  logged as stalled and as ended, and, with monitor on,
+  `broker_tool_usage_write_failures_total{outcome="stalled"}` must rise.
+  `/metrics` is read with a public test key's token (`client usage-metrics`;
+  config.yaml names its address as `monitor.metricsReader`);
+- tool-server paused: a call ends at 50 s with 502, and a caller that hangs up
+  is logged once, with no 'context canceled' line (the 50 s is also
+  config.yaml's providerHttp timeout, as deployed, so this checks what a caller
+  gets, not which bound gave it);
+- the broker's open connections to tool-server, counted in its network
+  namespace: some just after a search, none 35 s later (its 30 s idle limit);
+  then searches after 35 s, 65 s and 95 s idle still answer.
+
+One run covers the monitor state that is up, and prints it: run it after `up
+mock` and after `up mock monitor-off`. `edge-nginx` starts the `nginx-tool`
+service (profile `nginx`, the broker commit's `nginx.tool.conf`, which build.sh
+copies; brokers before 72f1d720 have none). From `client-outside`, on a network
+the conf treats as outside (10.250.0.0/24), the public routes answer
+(`/v1/tools`, `/v1/e2ee/pubkey`, `/v1/quote`, and `/v1/proxy` reaches the
+broker) and other paths and `/stub_status` get nginx's 403; `/stub_status`
+answers inside nginx's own container; from inside, a search, a 12 MB request
+and the locked-table case above go through it (its searches only: MySQL is read in
+its container and `/metrics` from the broker directly).
 
 `accept` puts a random marker in the queries, links, file names and files it
 sends, except the few whose content is the point of the case, and records it. The
@@ -183,7 +225,7 @@ the measurement. It saves the quote to `reports/quote.json`, which
 ```sh
 GATEWAY_LOOP_CAP=64 GATEWAY_LOOP_PER_CALLER=16 \
 ./ctl.sh up mock gateway   # the stack, plus the model broker, routershim, five gateways
-                           # (up mock gateway all: a sixth with all three tools on)
+                           # (up mock gateway all: a sixth with more tools on, GATEWAY_ALL_TOOLS)
 ./ctl.sh compare           # gwcompare: main and the new build, each setting
 ./ctl.sh client loop       # the tool loop, end to end
 ./ctl.sh gwload            # cap, cap+2, cap+42, cap+92 loops in flight, and memory
@@ -224,16 +266,30 @@ The gateways verify real quotes, so this round runs only under TDX. They all
 have the same flags but for the tools in `-seal-models`: `gateway-main`
 (main); `gateway-off` (the new build, tools off); `gateway-search` (Web Search
 only, `GATEWAY_SEARCH_TOOLS`, the first release's setting); with `all`,
-`gateway-new` (all three, `GATEWAY_ALL_TOOLS`, for the fetch and file cases; it
-needs a gateway with all three tools' code, and a build with Web Search alone
-refuses that setting at startup). Without it `client loop` sends its other
-cases to `gateway-search` and reports the fetch and file cases as `SKIP`: not
-covered, neither passed nor failed. `gateway-main-star` and `gateway-star` seal every model (`*`), which
+`gateway-new` (`GATEWAY_ALL_TOOLS`: `tool:web_search` first, then any of
+`tool:web_fetch`, `tool:file_parse`, `tool:datetime`; no default, `up ... all`
+refuses to start without it). A build refuses at startup a tool it does not
+have: for one with Web Fetch and datetime but no File Parse, set
+`GATEWAY_ALL_TOOLS=tool:web_search,tool:web_fetch,tool:datetime`. `client loop`
+runs a case that needs a tool only when gateway-new has it on, and reports the
+others as `SKIP`: not covered, neither passed nor failed. Without `all` it sends
+its other cases to `gateway-search`. `gateway-main-star` and `gateway-star` seal every model (`*`), which
 turns no tool on: a variant of tools off. Only gwcompare's fixed requests
 reach gateway-off and the two `*` gateways, none with the scan's markers: for
 them the scan shows that their logs and metrics were read. gateway-main also
 gets `client loop`'s search beside a PDF, which carries markers. They run with
 `-onchain=false`, so the chain's check of the signer is not tested.
+
+routershim gives each tool call the router's time (router 60ba2fba3): 55 s
+from its arrival; with less than 25 s left (40 s for file-parse) it answers 408
+`request_timeout` without sending, and it cuts an attempt at the end (502
+`provider_error` before the broker's headers, 502 `invalid_sealed_response`
+while its 200 is read). `client loop` shrinks that budget for two cases with `POST
+/shim/tool-budget` (`{"total","floor","file_floor"}` in ms) and puts it back
+with `DELETE`; it also puts it back when it starts, and a shrunk budget lapses
+after 2 minutes. It prices a unit of
+web-fetch at 5000 and of the other tools at 20000, so a fee under the wrong
+name shows.
 
 The sealed model is `mock-model`: a chatbot broker (`broker-model`, with its own
 MySQL) in front of mockupstream, so the gateways get a real quote and signature.
@@ -244,7 +300,8 @@ brokers and does not change either.
 `compare` runs gwcompare three or four times, each pass main and one setting
 of the build under test, named `new` (gwcompare lists the differences it
 expects of that name only), 11 s apart so that no pass meets the other
-gateways' 10 s catalog cache. First the tools off; with `all`, all three on;
+gateways' 10 s catalog cache. First the tools off; with `all`, gateway-new's
+tools (gwcompare's `-tools` without `file_parse`, which has no case there);
 then the Web Search only setting: its loop cases only checked for sanity, every
 other case, the file ones included, compared with main as it is (with
 `file_parse` off a file must change nothing). Last, main and the new build both with `*`: no unexplained difference (the

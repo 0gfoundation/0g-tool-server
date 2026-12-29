@@ -1,9 +1,9 @@
 # The round with the gateway, on the dev machine only (the gateways verify real
 # quotes): ./ctl.sh up mock gateway [all]. Gateways with the same flags but for
 # -seal-models: main; the new build with the tools off; with Web Search only
-# (the first release's setting, GATEWAY_SEARCH_TOOLS); with all, all three
-# (profile all-tools, GATEWAY_ALL_TOOLS, for the fetch and file cases; a build
-# with Web Search alone refuses that setting); and main and the new build both
+# (the first release's setting, GATEWAY_SEARCH_TOOLS); with all, more tools
+# (profile all-tools, GATEWAY_ALL_TOOLS, which ctl.sh requires for it; a build
+# refuses at startup a tool it does not have); and main and the new build both
 # with -seal-models=* (every model sealed, which turns no tool on in a gateway
 # that turns tools on only by name), a variant of tools off. routershim stands
 # in for the router; a chatbot broker in front of mockupstream serves the sealed
@@ -201,7 +201,7 @@ services:
       - "-runtime-releases=false"
       - "-verify-responses=true"
       - "-auto-classifier-model=mock-model"
-      - "-seal-models=mock-model,${GATEWAY_ALL_TOOLS:-tool:web_search,tool:web_fetch,tool:file_parse}"
+      - "-seal-models=mock-model,${GATEWAY_ALL_TOOLS:-}"
 
   client:
     environment:

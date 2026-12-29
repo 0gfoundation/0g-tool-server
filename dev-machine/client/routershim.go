@@ -167,9 +167,7 @@ func routershim(ctx context.Context, listen, mockURL string) error {
 	})
 	mux.HandleFunc("POST /v1/tools/run", func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		st.toolStart()
-		defer st.toolRunning.Add(-1)
-		status := toolRun(w, r, broker, &traces, &st.tampered, &bills)
+		status := serveToolRun(w, r, broker, &traces, &st, &bills)
 		logger.Info("tool run", "status", status, "ms", time.Since(start).Milliseconds())
 	})
 	mux.HandleFunc("GET /shim/stats", func(w http.ResponseWriter, r *http.Request) { writeJSON(w, http.StatusOK, st.read(&bills)) })
@@ -184,6 +182,27 @@ func routershim(ctx context.Context, listen, mockURL string) error {
 			return
 		}
 		nextTamper.Store(&tm)
+		writeJSON(w, http.StatusOK, st.read(&bills))
+	})
+	mux.HandleFunc("POST /shim/tool-budget", func(w http.ResponseWriter, r *http.Request) {
+		var ms struct {
+			Total     *int64 `json:"total"`
+			Floor     *int64 `json:"floor"`
+			FileFloor *int64 `json:"file_floor"`
+		}
+		dec := json.NewDecoder(io.LimitReader(r.Body, 1<<10))
+		dec.DisallowUnknownFields()
+		if dec.Decode(&ms) != nil || ms.Total == nil || ms.Floor == nil || ms.FileFloor == nil ||
+			*ms.Total <= 0 || *ms.Floor < 0 || *ms.FileFloor < 0 {
+			http.Error(w, "want {total, floor, file_floor} in ms", http.StatusBadRequest)
+			return
+		}
+		budget.Store(&shrunkBudget{toolBudget{time.Duration(*ms.Total) * time.Millisecond, time.Duration(*ms.Floor) * time.Millisecond,
+			time.Duration(*ms.FileFloor) * time.Millisecond}, time.Now().Add(budgetTTL)})
+		writeJSON(w, http.StatusOK, st.read(&bills))
+	})
+	mux.HandleFunc("DELETE /shim/tool-budget", func(w http.ResponseWriter, r *http.Request) {
+		budget.Store(nil)
 		writeJSON(w, http.StatusOK, st.read(&bills))
 	})
 	mux.HandleFunc("POST /shim/model-trace", func(w http.ResponseWriter, r *http.Request) {
@@ -230,6 +249,7 @@ func routershim(ctx context.Context, listen, mockURL string) error {
 // toolRun forwards one sealed tool call to the broker, as the router does, and
 // answers with what the router would. It returns the status it answered.
 func toolRun(w http.ResponseWriter, r *http.Request, broker *http.Client, traces, tampered *atomic.Int64, bills *ledger) int {
+	arrival, b := time.Now(), currentBudget() // StampToolArrival: before the body is read
 	// The router's RequestIDMiddleware: on every answer, refusals included.
 	w.Header().Set("X-Request-ID", fmt.Sprintf("shim-%d", traces.Add(1)))
 	const maxBody = 16 << 20 // the router's toolBodyCap
@@ -249,9 +269,23 @@ func toolRun(w http.ResponseWriter, r *http.Request, broker *http.Client, traces
 	}
 	var env wire.Request
 	_ = json.Unmarshal(body, &env) // refuseBeforeBroker has decoded it
+	// Less than the floor left: not sent (ErrToolBudgetSpent), the caller's
+	// fault, no provider's.
+	floor := b.Floor
+	if tool, _ := wire.ToolName(env); tool == "file-parse" {
+		floor = b.FileFloor
+	}
+	if time.Until(arrival.Add(b.Total)) < floor {
+		writeToolErr(w, http.StatusRequestTimeout, "invalid_request_error", "request_timeout")
+		return http.StatusRequestTimeout
+	}
 	// Not the caller's context: the router runs (and charges) a call the
-	// gateway has given up on.
-	req, _ := http.NewRequestWithContext(context.WithoutCancel(r.Context()), "POST", brokerURL+"/v1/proxy/tools/run", bytes.NewReader(body))
+	// gateway has given up on. But not past the budget: an attempt is cut at
+	// arrival + total, before its headers a 502 provider_error, while its 200
+	// is read a 502 invalid_sealed_response; neither is charged.
+	ctx, cancel := context.WithDeadline(context.WithoutCancel(r.Context()), arrival.Add(b.Total))
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, "POST", brokerURL+"/v1/proxy/tools/run", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", session(listedKey))
 	resp, err := broker.Do(req)
@@ -271,7 +305,7 @@ func toolRun(w http.ResponseWriter, r *http.Request, broker *http.Client, traces
 	if resp.StatusCode != http.StatusOK {
 		// An error the router could not read whole: an ordinary failure.
 		if unreadable {
-			writeToolErr(w, http.StatusBadGateway, "api_error", "tool_backend_failed")
+			writeRelayed(w, http.StatusBadGateway, "api_error", "tool_backend_failed")
 			return http.StatusBadGateway
 		}
 		return relayError(w, resp.StatusCode, out)
@@ -296,9 +330,9 @@ func toolRun(w http.ResponseWriter, r *http.Request, broker *http.Client, traces
 	_ = json.Unmarshal(frame["usage"], &usage)
 	trace := map[string]any{"request_id": w.Header().Get("X-Request-ID")}
 	if usage.Units > 0 {
-		cost := 20000 * usage.Units
-		trace["billing"] = map[string]string{"currency": "usd", "total_cost": strconv.Itoa(cost)}
 		tool, _ := wire.ToolName(env)
+		cost := toolPrice(tool) * usage.Units
+		trace["billing"] = map[string]string{"currency": "usd", "total_cost": strconv.Itoa(cost)}
 		bills.toolBill(tool, int64(usage.Units), int64(cost))
 	}
 	frame["x_0g_trace"], _ = json.Marshal(trace)
@@ -407,10 +441,10 @@ func relayError(w http.ResponseWriter, status int, out []byte) int {
 			writeKeyMismatch(w)
 			return http.StatusConflict
 		case status == http.StatusBadRequest && strings.HasPrefix(message, "e2ee:"):
-			writeToolErr(w, http.StatusBadRequest, "invalid_request_error", "encryption_required")
+			writeRelayed(w, http.StatusBadRequest, "invalid_request_error", "encryption_required")
 			return http.StatusBadRequest
 		}
-		writeToolErr(w, http.StatusBadGateway, "api_error", "tool_backend_failed")
+		writeRelayed(w, http.StatusBadGateway, "api_error", "tool_backend_failed")
 		return http.StatusBadGateway
 	}
 	// The router reads the code only beside a non-empty string message
@@ -432,7 +466,7 @@ func relayError(w http.ResponseWriter, status int, out []byte) int {
 	}
 	// The router's wallet missing from the broker's allowlist: not the caller's.
 	if status == http.StatusForbidden && code == "tool_caller_not_allowed" {
-		writeToolErr(w, http.StatusBadGateway, "api_error", "tool_backend_failed")
+		writeRelayed(w, http.StatusBadGateway, "api_error", "tool_backend_failed")
 		return http.StatusBadGateway
 	}
 	// The router's throttle window on a 429 without Retry-After (5 s).
@@ -440,7 +474,8 @@ func relayError(w http.ResponseWriter, status int, out []byte) int {
 		w.Header().Set("Retry-After", "5")
 	}
 	typ, code := toolErrorFor(status, code)
-	writeToolErr(w, status, typ, code)
+	// A provider's error relayed: the router's withErrorTrace adds who answered.
+	writeRelayed(w, status, typ, code)
 	return status
 }
 
@@ -474,7 +509,24 @@ func errorMessage(body []byte) string {
 func writeKeyMismatch(w http.ResponseWriter) {
 	writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]string{
 		"message": "e2ee_key_mismatch: the request was sealed to a key the provider no longer uses; fetch the key again and re-seal",
-		"type":    "invalid_request_error", "code": "e2ee_key_mismatch"}})
+		"type":    "invalid_request_error", "code": "e2ee_key_mismatch"}, "x_0g_trace": relayTrace(w)})
+}
+
+// writeRelayed is an error the router writes for a provider's answer
+// (captureProviderError): withErrorTrace adds who answered.
+func writeRelayed(w http.ResponseWriter, status int, typ, code string) {
+	writeJSON(w, status, map[string]any{
+		"error":      map[string]string{"message": "routershim: " + code, "type": typ, "code": code},
+		"x_0g_trace": relayTrace(w),
+	})
+}
+
+// relayTrace is the router's TraceInfo without provider_identity, which it adds
+// only for a provider with an identity; routershim's tool provider has none.
+// Not modelled either: the router does not send a call whose caller has
+// already gone; routershim does (no case hangs up before the call).
+func relayTrace(w http.ResponseWriter) map[string]string {
+	return map[string]string{"request_id": w.Header().Get("X-Request-ID"), "provider": provider}
 }
 
 // toolErrors are the codes the router relays in its own words, by status (its
@@ -516,6 +568,42 @@ func copyHeader(w http.ResponseWriter, h http.Header, keys ...string) {
 			w.Header().Set(k, v)
 		}
 	}
+}
+
+// toolPrice is routershim's price of a unit of tool: 20000, but 5000 for
+// web-fetch (as mockupstream's mockFetchFee), so that a fee put under the
+// wrong tool's name shows.
+func toolPrice(tool string) int {
+	if tool == "web-fetch" {
+		return 5000
+	}
+	return 20000
+}
+
+// toolBudget is the router's time for one tool call (60ba2fba3 executor.go
+// toolAttemptTimeout): total from its arrival, stamped before the body is read;
+// an attempt is not sent with less than floor left (fileFloor for file-parse),
+// and is cut at the end of total. POST /shim/tool-budget shrinks it for a test.
+type toolBudget struct{ Total, Floor, FileFloor time.Duration }
+
+var routerBudget = toolBudget{Total: 55 * time.Second, Floor: 25 * time.Second, FileFloor: 40 * time.Second}
+
+// budget is a shrunk budget and when it lapses: a client killed mid-case
+// cannot leave it for the runs after (compare, gwload).
+var budget atomic.Pointer[shrunkBudget]
+
+type shrunkBudget struct {
+	toolBudget
+	until time.Time
+}
+
+const budgetTTL = 2 * time.Minute
+
+func currentBudget() toolBudget {
+	if b := budget.Load(); b != nil && time.Now().Before(b.until) {
+		return b.toolBudget
+	}
+	return routerBudget
 }
 
 func writeToolErr(w http.ResponseWriter, status int, typ, code string) {
@@ -608,12 +696,22 @@ type shimStats struct {
 	modelCalls, toolRuns, toolRunning, toolPeak, tampered atomic.Int64
 }
 
+// lastTool is routershim's last answer to a tool run: its status and, for an
+// error, its code.
+type lastTool struct {
+	Status int    `json:"status"`
+	Code   string `json:"code,omitempty"`
+}
+
+var lastToolAnswer atomic.Pointer[lastTool]
+
 type shimCounts struct {
-	ModelCalls int64  `json:"model_calls"`
-	ToolRuns   int64  `json:"tool_runs"`
-	ToolPeak   int64  `json:"tool_peak"` // the most tool runs at once since the last POST
-	Tampered   int64  `json:"tampered"`  // 200s changed as POST /shim/tamper asked
-	Billed     billed `json:"billed"`    // the simulated charges (ledger)
+	LastTool   *lastTool `json:"last_tool"`
+	ModelCalls int64     `json:"model_calls"`
+	ToolRuns   int64     `json:"tool_runs"`
+	ToolPeak   int64     `json:"tool_peak"` // the most tool runs at once since the last POST
+	Tampered   int64     `json:"tampered"`  // 200s changed as POST /shim/tamper asked
+	Billed     billed    `json:"billed"`    // the simulated charges (ledger)
 }
 
 func (s *shimStats) toolStart() {
@@ -624,7 +722,7 @@ func (s *shimStats) toolStart() {
 }
 
 func (s *shimStats) read(l *ledger) shimCounts {
-	return shimCounts{s.modelCalls.Load(), s.toolRuns.Load(), s.toolPeak.Load(), s.tampered.Load(), l.read()}
+	return shimCounts{lastToolAnswer.Load(), s.modelCalls.Load(), s.toolRuns.Load(), s.toolPeak.Load(), s.tampered.Load(), l.read()}
 }
 
 // tamper is a change POST /shim/tamper asks of the next tool run's 200: a
@@ -641,6 +739,40 @@ type tamper struct {
 // nextTamper is armed by POST /shim/tamper and taken by the next tool run that
 // gets a 200 from the broker. Only for cases that run one at a time.
 var nextTamper atomic.Pointer[tamper]
+
+// serveToolRun is POST /v1/tools/run: toolRun, counted, its answer kept for
+// GET /shim/stats (last_tool).
+func serveToolRun(w http.ResponseWriter, r *http.Request, broker *http.Client, traces *atomic.Int64, st *shimStats, bills *ledger) int {
+	st.toolStart()
+	defer st.toolRunning.Add(-1)
+	rec := &codeRecorder{ResponseWriter: w}
+	status := toolRun(rec, r, broker, traces, &st.tampered, bills)
+	lastToolAnswer.Store(&lastTool{status, rec.code()})
+	return status
+}
+
+// codeRecorder keeps the start of an answer, for its error code.
+type codeRecorder struct {
+	http.ResponseWriter
+	head []byte
+}
+
+func (c *codeRecorder) Write(p []byte) (int, error) {
+	if room := 64<<10 - len(c.head); room > 0 {
+		c.head = append(c.head, p[:min(room, len(p))]...)
+	}
+	return c.ResponseWriter.Write(p)
+}
+
+func (c *codeRecorder) code() string {
+	var e struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	_ = json.Unmarshal(c.head, &e)
+	return e.Error.Code
+}
 
 type statusRecorder struct {
 	http.ResponseWriter
