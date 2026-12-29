@@ -3,7 +3,8 @@
 Runs tool-server and file-parser behind the real broker, in one Docker Compose
 stack: a local hardhat chain, MySQL, the broker with all three tools, the two
 servers and optionally `mockexa`. A test
-client talks to the broker directly. There is no router, gateway or billing.
+client talks to the broker directly. There is no router or billing; on the dev
+machine a second round adds the gateway (below).
 
 The same scripts run on a Mac, with the broker's mock TEE, and on a TDX dev
 machine (dstack), with the real one. Everything here is a test credential: the
@@ -30,7 +31,19 @@ export BROKER_REPO=...    # clone of 0g-serving-broker
 export PROTOCOL_REPO=...  # clone of 0g-pc-e2ee
 export CONTRACT_REPO=...  # clone of 0g-serving-contract
 ./build.sh                # TOOL=<commit> builds another tool-server
+# for the round with the gateway, also:
+export GATEWAY_REPO=...   # clone of 0g-pc-e2ee with both gateway commits
+GATEWAY=<commit> GATEWAY_BASE=<main commit> ./build.sh
 ```
+
+`GATEWAY` is the gateway under test; `GATEWAY_BASE` is the commit of main that
+its branch left from, which it is compared with. `GATEWAY` must turn the tools
+on by name (`tool:web_search`), and `*` must turn none on; the candidate
+`13b77f7` does neither, so it cannot be the one under test. `gwcompare` comes
+from its image too, so its case names and its list of expected differences are
+the ones the compare passes use. Its `mockupstream` must follow
+`MOCKTOOL` lines on plaintext rounds, streamed or not, as the model broker hands
+it plaintext. Without `GATEWAY_REPO` the gateway images are not rebuilt.
 
 ## On a Mac, mock TEE
 
@@ -119,6 +132,19 @@ Then it sends waves of N searches and pages at once for 20 seconds and counts th
 answers: only 200 and that 429 pass, and each tool needs some 200s, at least
 one a wave in all; a 503 or an error in another format fails.
 
+`client routershim` stands in for the router in front of the gateways, in the
+round with the gateway. It answers route previews for tools with this broker,
+forwards tool calls to it and checks the replies as the router does, sends the
+sealed model's calls to the model broker, and passes everything else to
+mockupstream. What it simulates is listed in `client/routershim.go`: the trace
+and bill on tool runs, the error texts; on model calls it adds no trace, so the
+model rounds' `x_0g_tools` entries carry no cost. It refuses to run with the
+real Exa, whose calls it would not count. Its refusals before the broker, its mapping of
+the broker's errors and its check of a 200 (with frames sealed in the test)
+have unit tests: `go test ./...` in `client/`, after `./build.sh` has put the
+protocol in `.build/`. What it leaves out of the router (repeated keys, the
+signature, provider health, the account's own refusals) is listed in the same file.
+
 ## On the dev machine, real TDX
 
 Create `ssh_config` and `known_hosts` first, from `ssh_config.example`.
@@ -140,6 +166,122 @@ prove that the broker asked for that quote: root on the machine can ask
 `dstack.sock` for one over anything, and the compose file is not checked against
 the measurement. It saves the quote to `reports/quote.json`, which
 `.build/client-mac verify FILE` checks again elsewhere.
+
+## The round with the gateway (dev machine, mockexa only)
+
+```sh
+GATEWAY_LOOP_CAP=64 GATEWAY_LOOP_PER_CALLER=16 \
+./ctl.sh up mock gateway   # the stack, plus the model broker, routershim, five gateways
+                           # (up mock gateway all: a sixth with all three tools on)
+./ctl.sh compare           # gwcompare: main and the new build, each setting
+./ctl.sh client loop       # the tool loop, end to end
+./ctl.sh gwload            # cap, cap+2, cap+42, cap+92 loops in flight, and memory
+GWLOAD_SIZE=10480000 ./ctl.sh gwload 8 16 32 64   # each request just under the gateway's 10 MiB;
+                           # stops past GWLOAD_STOP_MIB (1536) of gateway memory, or when a
+                           # service on the way is killed at its mem_limit
+./ctl.sh scan              # also the gateways' logs and /metrics, the model broker
+./ctl.sh down
+```
+
+`GATEWAY_LOOP_CAP` and `GATEWAY_LOOP_PER_CALLER` are the tool-loop caps the
+gateways run with (`ZG_GATEWAY_TOOL_LOOP_MAX_INFLIGHT`,
+`ZG_GATEWAY_TOOL_LOOP_MAX_PER_CALLER`); there is no default, since the build
+under test decides them, and `gwload` checks against the same numbers. A build
+without a per-caller cap (275b4f5) needs `GATEWAY_LOOP_PER_CALLER=0`, and
+`GATEWAY_BASE=d3434e2` for its main. With `GWLOAD_SIZE`, the counts of loops
+started at once are not checked (an early loop can end while a large upload is
+still being read): run the levels without it for those. In this round both brokers take 200 at once, not 20: the model broker's config
+says so, and `ctl.sh up … gateway` gives the tool broker a copy of
+`broker/config.yaml` with 200 (its comments still say 20), so that the
+gateway's tool-loop cap, not a broker, refuses the excess. `gwload` reads both
+caps from the brokers' own start-up logs and refuses to run unless the
+tool-loop cap is below them; `crowd` and `load`, which test the tool broker's
+20, refuse to run in this round. With up to 64 large requests at once, the
+model broker (1 GiB) may be the first to reach its memory limit. The services that carry
+the large requests have a `mem_limit` and no swap (gateway-search 2560 MiB,
+broker-model 1 GiB, mockupstream 768 MiB, routershim 512 MiB), so that the 8 GiB
+machine stays up; `gwload` refuses to run unless `docker stats` shows those
+limits, prints the sampled peak (about one sample a second) of each and of the
+tool broker, and stops at the first level that kills one. The downstream
+limits may end a 10 MiB run before 64: the report then names the level reached
+and the service that stopped.
+Not covered: a key past its own cap while other keys fill the gateway (the
+per-caller 429 before the gateway's 503), and the key's other spellings
+(`x-api-key`, `Bearer` in other cases).
+
+The gateways verify real quotes, so this round runs only under TDX. They all
+have the same flags but for the tools in `-seal-models`: `gateway-main`
+(main); `gateway-off` (the new build, tools off); `gateway-search` (Web Search
+only, `GATEWAY_SEARCH_TOOLS`, the first release's setting); with `all`,
+`gateway-new` (all three, `GATEWAY_ALL_TOOLS`, for the fetch and file cases; it
+needs a gateway with all three tools' code, and a build with Web Search alone
+refuses that setting at startup). Without it `client loop` sends its other
+cases to `gateway-search` and reports the fetch and file cases as `SKIP`: not
+covered, neither passed nor failed. `gateway-main-star` and `gateway-star` seal every model (`*`), which
+turns no tool on: a variant of tools off. Only gwcompare's fixed requests
+reach gateway-off and the two `*` gateways, none with the scan's markers: for
+them the scan shows that their logs and metrics were read. gateway-main also
+gets `client loop`'s search beside a PDF, which carries markers. They run with
+`-onchain=false`, so the chain's check of the signer is not tested.
+
+The sealed model is `mock-model`: a chatbot broker (`broker-model`, with its own
+MySQL) in front of mockupstream, so the gateways get a real quote and signature.
+Its provider key is hardhat's account 3, the same account the accept suite uses
+as a caller outside the tool broker's whitelist; that is two roles on two
+brokers and does not change either.
+
+`compare` runs gwcompare three or four times, each pass main and one setting
+of the build under test, named `new` (gwcompare lists the differences it
+expects of that name only), 11 s apart so that no pass meets the other
+gateways' 10 s catalog cache. First the tools off; with `all`, all three on;
+then the Web Search only setting: its loop cases only checked for sanity, every
+other case, the file ones included, compared with main as it is (with
+`file_parse` off a file must change nothing). Last, main and the new build both with `*`: no unexplained difference (the
+`/v1/tools` 404s are gwcompare's listed ones; its first request, which checks
+that main answers at all, asks for mock-model), on mock-model's chat and
+messages cases, the `/v1/tools` cases and `/v1/models` only; a run with no
+chat or messages case counts as broken. This stack can seal no other model,
+and under `*` `0g/auto` is sealed as a model rather than routed, so main fails
+`plain-model` and `0g/auto` under `*` for want of a quote: they are left to the
+gateway repository's own comparison. `client loop` checks its `501 tools_not_enabled` and a search beside
+a file. ARGS go to the first pass only. All passes skip the
+cases that script the upstream's errors
+(`X-0G-Mock-*`, `-no-scripted`), which broker-model does not pass through, and
+sealed images, speech and embeddings (`-no-sealed-media`); the gateway
+repository's own comparison runs those against mockupstream directly.
+
+`client loop` scripts the model with `MOCKTOOL` lines and checks searches,
+pages (the user's links and search results allowed, links in system, assistant
+and tool messages refused), `max_uses`, name clashes, PDFs (one parse each, one
+at a time, the cache, a damaged file, the broker's file places full), in chat
+and messages, streamed and not; the pages and PDFs only with `all` (otherwise
+`SKIP`). It reads routershim's counts (`GET /shim/stats`) to check that no
+model was called and that parses did not overlap; the search cases are the
+control that it counts model calls and tool runs at all. `gwload` spreads the
+loops over made-up API keys, no more per key than the per-caller cap, and
+checks that every loop succeeds up to the gateway's tool-loop cap, that past it
+exactly the cap succeed when started at once and the excess gets
+`503 tool_loop_busy` with Retry-After, and nothing else. With a per-caller cap
+below the gateway's, it first starts the per-caller cap plus 4 (at most the
+gateway's cap) from one key at once: exactly the per-caller cap succeed, the
+rest get `429 tool_loop_caller_limit` with Retry-After.
+
+Not covered here: `sent_query`/`redactions` and citations in `x_0g_tools`,
+`X-Should-Retry` after billed calls, the round cap and the last round without
+tools, dropping the caller's calls beside a server tool's, the query length
+limit, files over 7 MiB, text files and other types, `file_id`, the file count
+limit, `: ping` comments, the 501 when the tools are on but responses are not
+verified, `web_search` and `web_fetch` listed together where only Web Search is
+on, a search beside a file in `/v1/messages` or with `preferred` transit, the `openrouter:` spellings
+other than `openrouter:web_fetch` where only Web Search is on, `n` other than 1
+(400 `invalid_n`), the loop's time limits (504 `tool_loop_timeout`), 502
+`invalid_sealed_response` for a tool 200 that fails the checks, a tool failure
+handed to the model as an error result, 503 `pinned_provider_unavailable`,
+`0g/auto` with files, `preferred` transit, URL normalization, and links found
+in fetched pages. Where routershim falls short of the router (large bodies at
+once, the signature check, provider health) is listed in
+`client/routershim.go`: those differences show up only against the real
+router, on staging.
 
 ## Real Exa
 

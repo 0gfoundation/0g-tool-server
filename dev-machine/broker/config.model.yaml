@@ -1,0 +1,53 @@
+# The model provider in front of mockupstream, for the round with the gateway:
+# a chatbot broker, so the sealed chat has a real quote and signature. From
+# api/inference/integration/provider/config.example.yaml, on the local hardhat
+# chain. The keys here are hardhat's published test keys: they are worth
+# nothing and must never be used on a real chain.
+interval:
+  autoSettleBufferTime: "60s"
+  forceSettlementProcessor: "10m"
+  settlementProcessor: "5m"
+
+contractAddress: "0x0165878A594ca255338adfa4d48449f69242Eb8F"
+network:
+  url: "http://hardhat:8545"
+  chainID: 31337
+  # Public test value: hardhat's published default account 3. Never use it on a
+  # real chain.
+  privateKeys:
+    - 7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6 # account 3
+  transactionLimit: 5000000
+  gasEstimationBuffer: 100000
+
+database:
+  dsn: "root:123456@tcp(mysql-model:3306)/provider?parseTime=true"
+
+logger:
+  format: text
+  level: debug
+  path: ./logs/inference.log
+  rotationCount: 7
+
+service:
+  type: "chatbot"
+  providerType: "decentralized"
+  targetUrl: "http://mockupstream:8080/v1"
+  servingUrl: "http://broker-model:3080"
+  model: "mock-model"
+  verifiability: "TeeML"
+  priceDenomination: "NATIVE"
+  inputPrice: "0"
+  outputPrice: "0"
+
+# Room for every loop gwload runs at once (the broker's default is 20), so
+# that the gateway's tool-loop cap, not this broker, refuses the excess.
+concurrencyLimit:
+  maxGlobalConcurrent: 200
+
+whitelist:
+  enabled: true
+  userAddresses:
+    - "0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC" # account 2, the test client
+
+monitor:
+  enable: true

@@ -57,13 +57,19 @@ report() { # name, a word it must hold, patterns; the source is in $src
 
 services="hardhat mysql tool-server file-parser broker"
 [ "$exa" = real ] || services="$services mockexa"
+[ -z "$(round)" ] || services="$services mysql-model broker-model mockupstream routershim gateway-main gateway-main-star gateway-off gateway-star gateway-search"
+! alltools || services="$services gateway-new"
 for svc in $services; do
   id=$(dc ps -aq "$svc")
   [ -n "$id" ] || { fail "$svc has no container"; continue; }
   docker logs "$id" > "$src" 2>&1 || { fail "cannot read the log of $svc"; continue; }
   case $svc in
     hardhat) word="Starting Hardhat node" ;;
-    mysql) word="ready for connections" ;;
+    mysql|mysql-model) word="ready for connections" ;;
+    broker-model) word="Whitelist: enabled" ;;
+    mockupstream) word="mockupstream listening" ;;
+    routershim) word="routershim listening" ;;
+    gateway-*) word="gateway listening" ;;
     tool-server) word='"tool run"' ;;
     broker) word="Whitelist: enabled" ;;
     file-parser) word="file-parser listening" ;;
@@ -78,6 +84,21 @@ done
 if dc exec -T broker sh -c 'cat /app/logs/inference.log.*' > "$src"; then
   report "broker log files" "Whitelist: enabled" "$@"
 else fail "cannot read the broker's log files"; fi
+
+if [ -n "$(round)" ]; then
+  if dc exec -T broker-model sh -c 'cat /app/logs/inference.log.*' > "$src"; then
+    report "broker-model log files" "Whitelist: enabled" "$@"
+  else fail "cannot read broker-model's log files"; fi
+  # The gateways' metrics: their labels must hold nothing a caller sent. The
+  # gateway image has no shell, so the broker's wget reads them.
+  gateways="gateway-main gateway-main-star gateway-off gateway-star gateway-search"
+  ! alltools || gateways="$gateways gateway-new"
+  for g in $gateways; do
+    if dc exec -T broker wget -qO- "http://$g:9090/metrics" > "$src"; then
+      report "metrics of $g" "# HELP" "$@"
+    else fail "cannot read the metrics of $g"; fi
+  done
+fi
 
 # Files a container left: its own file system, and what file-parser has in
 # memory, which an export does not include.
@@ -99,6 +120,11 @@ if mysql sh -c 'cd /var/lib/mysql && find . -type f -exec cat {} +' > "$src"; th
   report "mysql raw files" "$planted" "$@"
 else fail "cannot read MySQL's files"; fi
 mysql mysql -uroot -e 'DROP DATABASE scan_control'
+if [ -n "$(round)" ]; then
+  if dc exec -T -e MYSQL_PWD=123456 mysql-model sh -c 'mysqldump -uroot --all-databases --skip-extended-insert' > "$src"; then
+    report "mysql-model dump" "CREATE TABLE" "$@"
+  else fail "cannot dump mysql-model"; fi
+fi
 
 echo "total hits and failures: $total"
 [ "$total" -eq 0 ]

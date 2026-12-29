@@ -50,6 +50,7 @@ type suite struct {
 	ctx                    context.Context
 	marker, kept, personal string
 	failed                 int
+	notCovered             int // cases this build cannot run (skip)
 	// runs is how many calls the broker should have passed on to the tool
 	// server; ctl.sh compares it with the tool server's log.
 	runs int
@@ -94,6 +95,12 @@ func (t *suite) test(name string, f func() error) {
 	}
 }
 
+// skip reports a case this build cannot run: neither a pass nor a failure.
+func (t *suite) skip(name, why string) {
+	t.notCovered++
+	fmt.Printf("SKIP  %-62s %s\n", name, why)
+}
+
 // done resets mockexa and sums up.
 func (t *suite) done() error {
 	if err := t.c.mock(t.ctx, "/mock/reset"); err != nil {
@@ -102,10 +109,17 @@ func (t *suite) done() error {
 	if err := record("tool-runs", fmt.Sprint(t.runs)); err != nil {
 		return err
 	}
+	if t.notCovered > 0 {
+		fmt.Printf("%d cases not covered (SKIP)\n", t.notCovered)
+	}
 	if t.failed > 0 {
 		return fmt.Errorf("%d cases failed", t.failed)
 	}
-	fmt.Println("all cases passed")
+	if t.notCovered > 0 {
+		fmt.Println("all cases run passed")
+	} else {
+		fmt.Println("all cases passed")
+	}
 	return nil
 }
 

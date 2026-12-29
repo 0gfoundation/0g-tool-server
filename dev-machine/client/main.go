@@ -1,4 +1,5 @@
-// Command client tests a tool broker directly, without the router or gateway.
+// Command client tests a tool broker directly, without the router or gateway;
+// routershim stands in for the router when a gateway is put in front.
 //
 //	client accept        the acceptance cases of all tools
 //	client degraded      what must still work while file-parser is stopped
@@ -7,6 +8,9 @@
 //	client bench [-n N]  latency, each step on its own
 //	client load [-files N] [-for D]   large files in flight, and what others notice
 //	client crowd [-calls N] [-for D]  more searches and pages at once than the broker takes
+//	client routershim    stands in for the router in front of the gateway (round two)
+//	client loop          the gateway's tool loop, through the new gateway (round two)
+//	client loopload [-calls N] [-for D] [-size B]  N tool loops in flight on the new gateway, each request B bytes
 //	client wide -case K  sealed requests of 8 MB the broker must refuse unread (wide.sh)
 //	client search        one search with a harmless query
 //	client fetch         one page with a harmless link
@@ -51,14 +55,16 @@ func env(name, fallback string) string {
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: client accept|degraded|slow|parse|bench|load|crowd|wide|search|fetch|quote|verify")
+		fmt.Fprintln(os.Stderr, "usage: client accept|degraded|slow|parse|bench|load|crowd|routershim|loop|loopload|wide|search|fetch|quote|verify")
 		os.Exit(2)
 	}
-	// Every command ends in 10 minutes.
+	// Every command but routershim, which serves until it is stopped, ends in 10 minutes.
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	ctx, cancel = context.WithTimeout(ctx, 10*time.Minute)
-	defer cancel()
+	if os.Args[1] != "routershim" {
+		ctx, cancel = context.WithTimeout(ctx, 10*time.Minute)
+		defer cancel()
+	}
 	if err := run(ctx, os.Args[1], os.Args[2:]); err != nil {
 		fmt.Println("FAILED:", err)
 		os.Exit(1)
@@ -70,6 +76,7 @@ func run(ctx context.Context, cmd string, args []string) error {
 	n := fs.Int("n", 20, "samples per step, 20 or more")
 	files := fs.Int("files", 4, "large files in flight")
 	calls := fs.Int("calls", 30, "searches and pages at once, past the broker's cap")
+	size := fs.Int("size", 0, "loopload: each request this many bytes, padded in the system message (0: as small as it is)")
 	duration := fs.Duration("for", 20*time.Second, "how long to keep up the load")
 	kind := fs.String("case", "", "wide: baseline, members or fields")
 	_ = fs.Parse(args)
@@ -78,7 +85,8 @@ func run(ctx context.Context, cmd string, args []string) error {
 	}
 	if os.Getenv("EXA") == "real" {
 		switch cmd {
-		case "accept", "degraded", "slow", "parse", "bench", "load", "crowd", "wide":
+		// routershim would pass real searches through uncounted: not with the real Exa.
+		case "accept", "degraded", "slow", "parse", "bench", "load", "crowd", "routershim", "loop", "loopload", "wide":
 			return fmt.Errorf("%s needs mockexa, not the real Exa", cmd)
 		case "search", "fetch":
 			if err := spendBudget(); err != nil {
@@ -87,6 +95,9 @@ func run(ctx context.Context, cmd string, args []string) error {
 		}
 	}
 
+	if cmd == "routershim" {
+		return routershim(ctx, env("SHIM_LISTEN", ":8080"), env("UPSTREAM_MOCK_URL", "http://mockupstream:8080"))
+	}
 	if cmd == "verify" {
 		reply, err := os.ReadFile(fs.Arg(0))
 		if err != nil {
@@ -115,8 +126,17 @@ func run(ctx context.Context, cmd string, args []string) error {
 		return c.load(ctx, *files, *duration)
 	case "crowd":
 		return c.crowd(ctx, *calls, *duration)
+	case "loopload":
+		return c.loopLoad(ctx, *calls, *duration, *size)
 	case "wide":
 		return c.wide(ctx, *kind)
+	case "loop":
+		t, err := c.newSuite(ctx)
+		if err != nil {
+			return err
+		}
+		t.loop()
+		return t.done()
 	case "search":
 		return c.once(ctx, "web-search")
 	case "fetch":
