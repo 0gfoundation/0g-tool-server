@@ -6,17 +6,21 @@ Runs the tools of 0G Private Computer inside a TEE:
 - **web fetch** checks a link, has Exa read the page and returns its text;
 - **file parsing** turns a PDF or a text file into text. No file is kept.
 
-It sits behind the broker in the same CVM. It has no authentication and speaks
-plain HTTP, so it must only be reachable from inside the CVM.
+tool-server sits behind the broker, or behind tool-shell (below), in the same CVM.
+It has no authentication and speaks plain HTTP, so it must only be reachable
+from inside the CVM.
 
 ## Layout
 
 | Path | What it is |
 | --- | --- |
 | `cmd/tool-server` | the service: configuration, start and shutdown |
+| `cmd/shell` | tool-shell, the only way in from outside: opens sealed calls, seals and signs the results |
 | `cmd/file-parser` | turns PDFs into text, in a container of its own without a network; tool-server calls it over a Unix socket |
 | `cmd/mockexa` | a stand-in for the Exa API, for tests only; never send it real queries |
-| `internal/server` | HTTP interface, picking the tool by `tool`, errors and logging |
+| `internal/shell` | HTTP interface of tool-shell, and the signatures it keeps |
+| `internal/tee` | the keys of tool-shell and its quote, from dstack; `teetest` is a false dstack for tests |
+| `internal/server` | HTTP interface of tool-server, picking the tool by `tool`, errors and logging |
 | `internal/tool` | what a tool is, and its errors |
 | `internal/websearch` | the web search tool |
 | `internal/webfetch` | the web fetch tool; `link.go` decides which links are allowed |
@@ -216,7 +220,58 @@ Errors are `{"error": {"message": "…", "type": "…", "code": "…"}}`:
 | 429 | `tool_busy` | no turn within 5 seconds: too many files or large requests are running |
 | 502 | `tool_backend_failed` | Exa or file-parser failed or timed out |
 
+## tool-shell
+
+`cmd/shell` listens on port 3080 and is what the router and the gateway talk to.
+It has no image yet. It is plain HTTP: the TLS of the platform ends in front of
+it, so what must stay secret is sealed (0g-pc's SPEC §7.8).
+
+| Endpoint | Token | |
+| --- | --- | --- |
+| `POST /v1/tools/run` | yes | a sealed call; the answer is sealed, and `ZG-Res-Key` names its signature |
+| `GET /v1/tools` | yes | the tools, `{"tools": [{"tool": "web-search"}]}`; a 502 if tool-server is down |
+| `GET /v1/quote` | no | the TDX quote over the keys, made once at the start; signed in `ZG-Quote-Signature` |
+| `GET /v1/signature/{key}`, `GET /v1/proxy/signature/{key}` | no | the signature of an answer, for 10 minutes |
+
+The token is `Authorization: Bearer …`. Any other path or method is a 404. Only
+web search is offered.
+
+- It reads one variable, `TOOL_TOKEN`, of at least 32 bytes. It needs dstack's
+  socket at `/var/run/dstack.sock`, and tool-server at
+  `http://tool-server:8080`. It does not start without the token or a complete
+  quote, for which the app needs `public_tcbinfo`.
+- The signing key comes from dstack and stays the same for an app. The
+  encryption key is new at each start: a call sealed to an old one gets a 409,
+  and the gateway seals it again. A restart loses the signatures.
+- At most 20 calls run at once and 10000 signatures are kept. A call beyond
+  either gets a 429 before its tool runs; no signature is dropped to make room.
+- A request is at most 64 KiB and has 5 seconds, and what 1 MiB/s adds, to
+  arrive. tool-server has 50 seconds and at most 700 KiB for the result.
+- To stop, it waits up to 20 seconds for running calls, so give it more:
+  `stop_grace_period: 25s`. It takes no new connections meanwhile, so the
+  signatures of these calls, and of those just answered, may not be fetched any
+  more. The router then does not charge, but a call that it has already charged
+  can fail in the gateway. Turn the tools off in the router before a planned
+  restart.
+
+Errors look like those of tool-server, with these codes. Only a wrong token
+differs: a 401 with `{"error": "unauthorized"}`.
+
+| Status | Code | Meaning |
+| --- | --- | --- |
+| 400 | `encryption_required` | not sealed, without `_bind`, or cannot be opened |
+| 400 | `invalid_tool_input` | no tool name, too large, too many members, or tool-server says so |
+| 400 | `query_empty_after_redaction` | tool-server says so |
+| 404 | `unknown_tool` | not offered |
+| 404 | `not_found` | no such path or signature |
+| 408 | `request_timeout` | the body took too long |
+| 409 | `e2ee_key_mismatch` | sealed to an old key; the message starts with the code |
+| 429 | `tool_busy` | too many calls or signatures, or tool-server is busy |
+| 502 | `tool_backend_failed` | tool-server failed, took too long or gave an invalid result |
+
 ## Configuration
+
+This is about tool-server and file-parser; for tool-shell see above.
 
 | Variable | Default | |
 | --- | --- | --- |
@@ -367,6 +422,13 @@ without network access:
 
 ```sh
 ./test-image.sh
+```
+
+To check tool-shell against the code of the gateway and the router, with clones
+of their repositories (not in CI, since the router's is private):
+
+```sh
+GATEWAY_REPO=… ROUTER_REPO=… ./test-peers.sh
 ```
 
 ## Rules to keep
