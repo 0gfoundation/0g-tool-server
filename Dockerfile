@@ -1,6 +1,7 @@
 # No "syntax=" line: it would pull a frontend image that is not pinned.
 #
 #   docker build --platform linux/amd64 -t tool-server .
+#   docker build --platform linux/amd64 --target tool-shell -t tool-shell .
 #   docker build --platform linux/amd64 --target file-parser -t file-parser .
 #   docker build --platform linux/amd64 --target mockexa -t mockexa .
 #   docker build --platform linux/amd64 --target tool-server-mockexa -t tool-server-mockexa .
@@ -22,15 +23,21 @@ RUN GOOS=$TARGETOS GOARCH=$TARGETARCH go build -tags mockexa -trimpath -ldflags=
 # HTTPS needs, and no shell.
 FROM gcr.io/distroless/static-debian12@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab AS base
 USER 65532:65532
-EXPOSE 8080
 
 FROM base AS mockexa
+EXPOSE 8080
 COPY --from=build /out/mockexa /mockexa
 ENTRYPOINT ["/mockexa"]
 
 FROM base AS tool-server-mockexa
+EXPOSE 8080
 COPY --from=build-mockexa /out-mockexa/tool-server /tool-server
 ENTRYPOINT ["/tool-server"]
+
+FROM base AS tool-shell
+EXPOSE 3080
+COPY --from=build /out/shell /tool-shell
+ENTRYPOINT ["/tool-shell"]
 
 # alpine:3.25 (3.25.1). The files it parses are untrusted, so keep poppler up to
 # date. Alpine drops a package once it has a newer one: the build then fails
@@ -44,5 +51,6 @@ ENTRYPOINT ["/file-parser"]
 
 # Last, so that it is the default.
 FROM base AS tool-server
+EXPOSE 8080
 COPY --from=build /out/tool-server /tool-server
 ENTRYPOINT ["/tool-server"]

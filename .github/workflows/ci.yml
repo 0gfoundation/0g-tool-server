@@ -24,6 +24,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - run: docker build --platform linux/amd64 --target tool-server .
+      - run: docker build --platform linux/amd64 --target tool-shell .
       - run: docker build --platform linux/amd64 --target mockexa .
       - run: docker build --platform linux/amd64 --target tool-server-mockexa .
       - run: docker build --platform linux/amd64 --target file-parser .
@@ -33,6 +34,7 @@ jobs:
           cache: false
       - run: ./test-file-parser.sh
       - run: ./test-image.sh
+      - run: ./test-shell-image.sh
 
   # Publishes the production images of a commit on main. The mockexa images are
   # for tests and are never published. Deploy by the digest in the job summary,
@@ -49,7 +51,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [tool-server, file-parser]
+        target: [tool-server, tool-shell, file-parser]
     env:
       IMAGE: ghcr.io/0gfoundation/0g-tool-server/${{ matrix.target }}
       TARGET: ${{ matrix.target }}
