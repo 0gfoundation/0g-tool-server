@@ -223,8 +223,8 @@ Errors are `{"error": {"message": "…", "type": "…", "code": "…"}}`:
 ## tool-shell
 
 `cmd/shell` listens on port 3080 and is what the router and the gateway talk to.
-It has no image yet. It is plain HTTP: the TLS of the platform ends in front of
-it, so what must stay secret is sealed (0g-pc's SPEC §7.8).
+It is plain HTTP: the TLS of the platform ends in front of it, so what must stay
+secret is sealed (0g-pc's SPEC §7.8).
 
 | Endpoint | Token | |
 | --- | --- | --- |
@@ -373,16 +373,17 @@ poppler is 25.12.0, from Alpine 3.25; the versions are pinned in `Dockerfile`.
 
 ## Images
 
-Each push to `main` publishes `ghcr.io/0gfoundation/0g-tool-server/tool-server`
-and `ghcr.io/0gfoundation/0g-tool-server/file-parser` for its last commit, each
-tagged with the full commit hash, once `test` and `image` pass. Deploy both from
-the same commit. The packages are public.
+Each push to `main` publishes `tool-server`, `tool-shell` and `file-parser`, all
+under `ghcr.io/0gfoundation/0g-tool-server/`, for its last commit, each tagged
+with the full commit hash, once `test` and `image` pass. Deploy those that you
+use from the same commit. The packages are public; that of a new image is private
+at first, until an admin of the package changes it on GitHub.
 
-Deploy by digest, never by tag. Take the digests from the summaries of the two
-`publish` jobs, `publish (tool-server)` and `publish (file-parser)`, in a run on
-`main` for the commit you want: a tag or a label does not prove where an image
-came from. The attestation that GitHub signs for each image does (images from
-before it was added have none). Check both images, with `gh` 2.68 or later and
+Deploy by digest, never by tag. Take the digests from the summaries of the
+`publish` jobs, such as `publish (tool-server)`, in a run on `main` for the
+commit you want: a tag or a label does not prove where an image came from. The
+attestation that GitHub signs for each image does (images from before it was
+added have none). Check each image that you deploy, with `gh` 2.68 or later and
 logged in to GitHub:
 
 ```
@@ -393,7 +394,7 @@ gh attestation verify oci://ghcr.io/0gfoundation/0g-tool-server/tool-server@sha2
 Do not leave out the last two options: without them, an image built on any
 branch of this repository passes.
 
-If one of the two jobs failed, run it again; never pair images of different
+If one of these jobs failed, run it again; never pair images of different
 commits. GitHub deletes runs after about 90 days, so record the commit, the
 digests and the link to the run with the deployment. Running a job again gives
 the same commit a new digest and moves the tag, so do not clean up untagged
@@ -407,6 +408,7 @@ go test -run '^$' -fuzz '^FuzzRedact$' -fuzztime 45s ./internal/redact
 go test -run '^$' -fuzz '^FuzzAdjacentNumbers$' -fuzztime 45s ./internal/redact
 
 docker build --platform linux/amd64 --target tool-server -t tool-server .
+docker build --platform linux/amd64 --target tool-shell -t tool-shell .
 docker build --platform linux/amd64 --target file-parser -t file-parser .
 docker build --platform linux/amd64 --target mockexa -t mockexa .
 docker build --platform linux/amd64 --target tool-server-mockexa -t tool-server-mockexa .
@@ -424,6 +426,12 @@ without network access:
 
 ```sh
 ./test-image.sh
+```
+
+To check that the image of tool-shell runs tool-shell, with a false dstack:
+
+```sh
+./test-shell-image.sh
 ```
 
 To check tool-shell against the code of the gateway and the router, with clones
