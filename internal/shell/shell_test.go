@@ -29,11 +29,14 @@ import (
 )
 
 const (
-	token = "test-token-with-at-least-32-bytes"
+	token        = "test-token-with-at-least-32-bytes" // of staging
+	mainnetToken = "mainnet-token-of-at-least-32-byte"
 	// marker is in everything secret. It must not be in a log or an error.
 	marker = "zqx-marker-7731"
 	good   = `{"tool":"web-search","output":{"results":["` + marker + `"]},"usage":{"units":1}}`
 )
+
+var tokens = Tokens{Staging: token, Mainnet: mainnetToken}
 
 // rig is a shell between a gateway, which the tests play, and a tool-server.
 type rig struct {
@@ -86,11 +89,11 @@ func newRig(t *testing.T, tool http.HandlerFunc) *rig {
 	log := &lockedBuffer{}
 	r.log = log
 	t.Cleanup(func() {
-		if s := log.String(); strings.Contains(s, marker) || strings.Contains(s, token) {
+		if s := log.String(); strings.Contains(s, marker) || strings.Contains(s, token) || strings.Contains(s, mainnetToken) {
 			t.Errorf("the log has content or the token: %s", s)
 		}
 	})
-	if r.shell, err = New(id, token, server.URL, slog.New(slog.NewJSONHandler(log, nil))); err != nil {
+	if r.shell, err = New(id, tokens, server.URL, slog.New(slog.NewJSONHandler(log, nil))); err != nil {
 		t.Fatal(err)
 	}
 	front := httptest.NewServer(r.shell)
@@ -360,6 +363,7 @@ func TestAuth(t *testing.T) {
 	for name, auth := range map[string][]string{
 		"none": nil, "empty": {""}, "wrong": {"Bearer " + strings.Repeat("x", len(token))}, "short": {"Bearer " + token[:31]},
 		"longer": {"Bearer " + token + "x"}, "bare": {token}, "basic": {"Basic " + token}, "twice": {"Bearer " + token, "Bearer " + token},
+		"both": {"Bearer " + token, "Bearer " + mainnetToken}, "joined": {"Bearer " + token + mainnetToken}, "bare, mainnet": {mainnetToken},
 	} {
 		for _, path := range []string{"POST /v1/tools/run", "GET /v1/tools"} {
 			method, path, _ := strings.Cut(path, " ")
@@ -374,12 +378,86 @@ func TestAuth(t *testing.T) {
 	if r.calls() != 0 {
 		t.Error("tool-server was called")
 	}
+}
 
-	id := r.shell.id
-	for _, bad := range []string{"", token[:31]} {
-		if _, err := New(id, bad, "http://x", slog.Default()); err == nil {
-			t.Errorf("a token of %d bytes is accepted", len(bad))
+func TestTokens(t *testing.T) {
+	for want, c := range map[string]Tokens{
+		"TOOL_TOKEN_STAGING must have at least 32 bytes":        {token[:31], mainnetToken},
+		"TOOL_TOKEN_MAINNET must have at least 32 bytes":        {token, mainnetToken[:31]},
+		"TOOL_TOKEN_STAGING and TOOL_TOKEN_MAINNET must differ": {token, token},
+	} {
+		if _, err := New(nil, c, "http://x", slog.Default()); err == nil || err.Error() != want {
+			t.Errorf("New = %v, want %s", err, want)
 		}
+	}
+}
+
+// TestEnvironments checks that each token opens both endpoints, and that every
+// line of the log that is about a call has the environment.
+func TestEnvironments(t *testing.T) {
+	for env, token := range map[string]string{"staging": token, "mainnet": mainnetToken} {
+		t.Run(env, func(t *testing.T) {
+			var tool http.HandlerFunc = answer(200, good)
+			r := newRig(t, func(w http.ResponseWriter, req *http.Request) { tool(w, req) })
+			call := func() reply {
+				return r.do("POST", "/v1/tools/run", bytes.NewReader(r.seal(sealOptions{}).body()), "Bearer "+token)
+			}
+			lines := 0
+			logged := func(what string) {
+				t.Helper()
+				all := strings.Split(strings.TrimSpace(r.log.String()), "\n")
+				lines++
+				if last := all[len(all)-1]; len(all) != lines || !strings.Contains(last, `"env":"`+env+`"`) || !strings.Contains(last, what) {
+					t.Errorf("%s: %d lines, the last is %s", what, len(all), last)
+				}
+			}
+			if got := call(); got.status != 200 {
+				t.Errorf("call: %d %s", got.status, got.body)
+			}
+			logged(`"units":1`)
+			if got := r.do("GET", "/v1/tools", nil, "Bearer "+token); got.status != 200 {
+				t.Errorf("list: %d %s", got.status, got.body)
+			}
+
+			for range maxCalls {
+				r.shell.calls <- struct{}{}
+			}
+			wantError(t, "busy", call(), 429, "tool_busy")
+			logged("too many calls") // and nothing of the list before
+			for range maxCalls {
+				<-r.shell.calls
+			}
+			for r.shell.proofs.reserve() != nil {
+			}
+			wantError(t, "full", call(), 429, "tool_busy")
+			logged("too many signatures")
+			r.shell.proofs = newProofs()
+
+			tool = answer(500, "")
+			wantError(t, "failed", call(), 502, "tool_backend_failed")
+			logged("tool_backend_failed")
+			wantError(t, "unhealthy", r.do("GET", "/v1/tools", nil, "Bearer "+token), 502, "tool_backend_failed")
+			logged("not healthy")
+
+			client := r.shell.backend.client
+			r.shell.backend.client = &http.Client{Transport: panics{}}
+			wantError(t, "panic", call(), 502, "tool_backend_failed")
+			logged("panic")
+			r.shell.backend.client = client
+
+			ctx, cancel := context.WithCancel(context.Background())
+			tool = func(_ http.ResponseWriter, req *http.Request) {
+				cancel()
+				<-req.Context().Done()
+			}
+			req, _ := http.NewRequestWithContext(ctx, "POST", r.url+"/v1/tools/run", bytes.NewReader(r.seal(sealOptions{}).body()))
+			req.Header.Set("Authorization", "Bearer "+token)
+			if _, err := http.DefaultClient.Do(req); err == nil {
+				t.Error("answered")
+			}
+			r.idle(0) // the line is written before the place is free
+			logged("caller disconnected")
+		})
 	}
 }
 
@@ -465,7 +543,7 @@ func TestBadRequests(t *testing.T) {
 
 // TestLimits has the numbers of the contract. The other tests use the names.
 func TestLimits(t *testing.T) {
-	if maxCalls != 20 || MinToken != 32 || maxRequest != 65536 || readRate != 1048576 || maxResult != 716800 ||
+	if maxCalls != 20 || minToken != 32 || maxRequest != 65536 || readRate != 1048576 || maxResult != 716800 ||
 		maxErrorResult != 65536 || maxProofs != 10000 || proofTTL != 10*time.Minute || healthTimeout != 2*time.Second {
 		t.Error("a limit differs from the contract")
 	}

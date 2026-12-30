@@ -233,13 +233,15 @@ it, so what must stay secret is sealed (0g-pc's SPEC §7.8).
 | `GET /v1/quote` | no | the TDX quote over the keys, made once at the start; signed in `ZG-Quote-Signature` |
 | `GET /v1/signature/{key}`, `GET /v1/proxy/signature/{key}` | no | the signature of an answer, for 10 minutes |
 
-The token is `Authorization: Bearer …`. Any other path or method is a 404. Only
-web search is offered.
+The token is `Authorization: Bearer …`, one for the router of each environment.
+Both allow the same; the log says `staging` or `mainnet` for each call. Any other
+path or method is a 404. Only web search is offered.
 
-- It reads one variable, `TOOL_TOKEN`, of at least 32 bytes. It needs dstack's
-  socket at `/var/run/dstack.sock`, and tool-server at
-  `http://tool-server:8080`. It does not start without the token or a complete
-  quote, for which the app needs `public_tcbinfo`.
+- It reads two variables, `TOOL_TOKEN_STAGING` and `TOOL_TOKEN_MAINNET`, each of
+  at least 32 bytes and not the same. It needs dstack's socket at
+  `/var/run/dstack.sock`, and tool-server at `http://tool-server:8080`. It does
+  not start without both tokens or a complete quote, for which the app needs
+  `public_tcbinfo`.
 - The signing key comes from dstack and stays the same for an app. The
   encryption key is new at each start: a call sealed to an old one gets a 409,
   and the gateway seals it again. A restart loses the signatures.
@@ -435,7 +437,7 @@ GATEWAY_REPO=… ROUTER_REPO=… ./test-peers.sh
 
 - Queries, links, pages, results, URLs, file names, file contents and upstream
   replies never go into logs or error messages. Logs hold the tool name,
-  status, error code, a fixed-text reason, duration, units and the type and
-  count of redactions.
+  the environment of the caller, status, error code, a fixed-text reason,
+  duration, units and the type and count of redactions.
 - Redaction reduces leaks; it does not catch everything. Do not describe it as
   complete.

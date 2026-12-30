@@ -34,15 +34,18 @@ func (s *Shell) run(w http.ResponseWriter, r *http.Request) {
 	}
 	conn.SetReadDeadline(time.Now().Add(s.readGrace + time.Duration(length)*time.Second/readRate))
 
-	if !s.authorized(r) {
+	env := s.caller(r)
+	if env == "" {
 		refuse(w) // not logged: anyone could fill the log
 		return
 	}
+	log := s.log.With("env", env)
+	defer recovered(w, log)
 	select {
 	case s.calls <- struct{}{}:
 		defer func() { <-s.calls }()
 	default:
-		s.log.Warn("call refused", "status", errBusy.status, "code", errBusy.code, "reason", "too many calls")
+		log.Warn("call refused", "status", errBusy.status, "code", errBusy.code, "reason", "too many calls")
 		writeError(w, errBusy)
 		return
 	}
@@ -50,7 +53,7 @@ func (s *Shell) run(w http.ResponseWriter, r *http.Request) {
 	// and lost.
 	place := s.proofs.reserve()
 	if place == nil {
-		s.log.Warn("call refused", "status", errBusy.status, "code", errBusy.code, "reason", "too many signatures")
+		log.Warn("call refused", "status", errBusy.status, "code", errBusy.code, "reason", "too many signatures")
 		writeError(w, errBusy)
 		return
 	}
@@ -77,7 +80,7 @@ func (s *Shell) run(w http.ResponseWriter, r *http.Request) {
 	// net/http ends the context after a body that is too slow, too, but that
 	// caller is still there.
 	if r.Context().Err() != nil && e != errRequestTimeout {
-		s.log.Warn("tool call", "reason", "caller disconnected", "duration_ms", time.Since(start).Milliseconds())
+		log.Warn("tool call", "reason", "caller disconnected", "duration_ms", time.Since(start).Milliseconds())
 		if e == nil {
 			e = errBackendFailed
 		}
@@ -89,11 +92,11 @@ func (s *Shell) run(w http.ResponseWriter, r *http.Request) {
 		attrs = append(attrs, slog.String("tool", c.tool)) // one that is offered
 	}
 	if e != nil {
-		s.log.Warn("tool call", append(attrs, "status", e.status, "code", e.code, "reason", reason)...)
+		log.Warn("tool call", append(attrs, "status", e.status, "code", e.code, "reason", reason)...)
 		writeError(w, e)
 		return
 	}
-	s.log.Info("tool call", append(attrs, "status", http.StatusOK, "units", res.units)...)
+	log.Info("tool call", append(attrs, "status", http.StatusOK, "units", res.units)...)
 
 	// The signature first: the router asks for it as soon as it has the answer.
 	w.Header().Set("ZG-Res-Key", place.publish(signature))

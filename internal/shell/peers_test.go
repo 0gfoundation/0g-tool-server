@@ -28,7 +28,7 @@ func TestServePeers(t *testing.T) {
 	}
 	toolServer := httptest.NewServer(answer(200, good))
 	defer toolServer.Close()
-	h, err := New(id, token, toolServer.URL, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	h, err := New(id, tokens, toolServer.URL, slog.New(slog.NewJSONHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}

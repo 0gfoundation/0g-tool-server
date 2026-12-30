@@ -23,15 +23,32 @@ import (
 var maxUnits = map[string]int64{"web-search": 1}
 
 const (
-	// MinToken is the shortest token.
-	MinToken = 32
+	minToken = 32 // bytes
 	maxCalls = 20 // at once
 )
+
+// Tokens are what the routers prove themselves with, one for each environment.
+// Both allow the same.
+type Tokens struct{ Staging, Mainnet string }
+
+// Check names the variable of a bad token, never its value.
+func (t Tokens) Check() error {
+	switch {
+	case len(t.Staging) < minToken:
+		return errors.New("TOOL_TOKEN_STAGING must have at least 32 bytes")
+	case len(t.Mainnet) < minToken:
+		return errors.New("TOOL_TOKEN_MAINNET must have at least 32 bytes")
+	case t.Staging == t.Mainnet:
+		return errors.New("TOOL_TOKEN_STAGING and TOOL_TOKEN_MAINNET must differ")
+	}
+	return nil
+}
 
 // Shell is the handler.
 type Shell struct {
 	id      *tee.Identity
-	token   [sha256.Size]byte
+	staging [sha256.Size]byte // the hash of the token
+	mainnet [sha256.Size]byte
 	backend *backend
 	proofs  *proofs
 	calls   chan struct{}
@@ -41,11 +58,10 @@ type Shell struct {
 	readGrace time.Duration
 }
 
-// New returns the handler. Callers prove themselves with token; toolServer is
-// the base URL of tool-server.
-func New(id *tee.Identity, token, toolServer string, log *slog.Logger) (*Shell, error) {
-	if len(token) < MinToken {
-		return nil, errors.New("TOOL_TOKEN must have at least 32 bytes")
+// New returns the handler. toolServer is the base URL of tool-server.
+func New(id *tee.Identity, tokens Tokens, toolServer string, log *slog.Logger) (*Shell, error) {
+	if err := tokens.Check(); err != nil {
+		return nil, err
 	}
 	type entry struct {
 		Tool string `json:"tool"`
@@ -62,7 +78,8 @@ func New(id *tee.Identity, token, toolServer string, log *slog.Logger) (*Shell, 
 	}
 	return &Shell{
 		id:        id,
-		token:     sha256.Sum256([]byte(token)),
+		staging:   sha256.Sum256([]byte(tokens.Staging)),
+		mainnet:   sha256.Sum256([]byte(tokens.Mainnet)),
 		backend:   newBackend(toolServer),
 		proofs:    newProofs(),
 		calls:     make(chan struct{}, maxCalls),
@@ -76,13 +93,7 @@ func New(id *tee.Identity, token, toolServer string, log *slog.Logger) (*Shell, 
 // requests with a redirect or a 405, and the gateway gives up on a signature,
 // already paid for, on any 4xx but 404.
 func (s *Shell) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	defer func() {
-		// net/http would log the panic, and its value can hold content.
-		if recover() != nil {
-			s.log.Error("panic")
-			writeError(w, errBackendFailed)
-		}
-	}()
+	defer recovered(w, s.log)
 	switch route := r.Method + " " + r.URL.Path; route {
 	case "POST /v1/tools/run":
 		s.run(w, r)
@@ -106,28 +117,50 @@ func (s *Shell) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// recovered is deferred. net/http would log a panic, and its value can hold
+// content.
+func recovered(w http.ResponseWriter, log *slog.Logger) {
+	if recover() != nil {
+		log.Error("panic")
+		writeError(w, errBackendFailed)
+	}
+}
+
 // list answers with the tools, if tool-server is up.
 func (s *Shell) list(w http.ResponseWriter, r *http.Request) {
-	if !s.authorized(r) {
+	env := s.caller(r)
+	if env == "" {
 		refuse(w)
 		return
 	}
 	if !s.backend.healthy(r.Context()) {
-		s.log.Warn("tool-server is not healthy")
+		s.log.Warn("tool-server is not healthy", "env", env)
 		writeError(w, errBackendFailed)
 		return
 	}
 	writeJSON(w, http.StatusOK, s.tools)
 }
 
-func (s *Shell) authorized(r *http.Request) bool {
+// caller returns the environment whose token the request has, or "".
+func (s *Shell) caller(r *http.Request) string {
 	values := r.Header.Values("Authorization")
 	if len(values) != 1 {
-		return false
+		return ""
 	}
 	token, ok := strings.CutPrefix(values[0], "Bearer ")
 	got := sha256.Sum256([]byte(token)) // so that the length does not show either
-	return ok && subtle.ConstantTimeCompare(got[:], s.token[:]) == 1
+	// Always both, so that the time does not show which one it is.
+	staging := subtle.ConstantTimeCompare(got[:], s.staging[:])
+	mainnet := subtle.ConstantTimeCompare(got[:], s.mainnet[:])
+	switch {
+	case !ok:
+		return ""
+	case staging == 1:
+		return "staging"
+	case mainnet == 1:
+		return "mainnet"
+	}
+	return ""
 }
 
 // refuse answers 401 in the old format, without a code: the router then takes it

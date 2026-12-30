@@ -4,7 +4,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"io"
 	stdlog "log"
 	"log/slog"
@@ -21,7 +20,7 @@ import (
 )
 
 // Fixed: whoever starts the image chooses its environment, and must not be able
-// to send the calls elsewhere. TOOL_TOKEN is all that is read from it.
+// to send the calls elsewhere. Only the two tokens are read from it.
 const (
 	listenAddr   = ":3080"
 	toolServer   = "http://tool-server:8080"
@@ -38,18 +37,24 @@ func main() {
 	stdlog.SetOutput(io.Discard)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	if err := run(ctx, os.Getenv("TOOL_TOKEN"), dstackSocket, listenAddr, toolServer, log); err != nil {
+	if err := run(ctx, readTokens(), dstackSocket, listenAddr, toolServer, log); err != nil {
 		log.Error("tool-shell stopped", "error", err.Error())
 		os.Exit(1)
 	}
 }
 
+func readTokens() shell.Tokens {
+	return shell.Tokens{
+		Staging: strings.TrimSpace(os.Getenv("TOOL_TOKEN_STAGING")),
+		Mainnet: strings.TrimSpace(os.Getenv("TOOL_TOKEN_MAINNET")),
+	}
+}
+
 // run serves until ctx ends, then lets running calls finish. Their signatures
 // can no longer be fetched then.
-func run(ctx context.Context, token, socket, addr, toolServer string, log *slog.Logger) error {
-	token = strings.TrimSpace(token)
-	if len(token) < shell.MinToken {
-		return errors.New("TOOL_TOKEN must have at least 32 bytes")
+func run(ctx context.Context, tokens shell.Tokens, socket, addr, toolServer string, log *slog.Logger) error {
+	if err := tokens.Check(); err != nil {
+		return err
 	}
 	attestCtx, cancel := context.WithTimeout(ctx, attestTimeout)
 	defer cancel()
@@ -57,7 +62,7 @@ func run(ctx context.Context, token, socket, addr, toolServer string, log *slog.
 	if err != nil {
 		return err
 	}
-	h, err := shell.New(id, token, toolServer, log)
+	h, err := shell.New(id, tokens, toolServer, log)
 	if err != nil {
 		return err
 	}
